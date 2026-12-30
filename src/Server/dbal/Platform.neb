@@ -76,6 +76,31 @@ export abstract class Platform
     return "TEXT"
   end
 
+  --- Returns the type of a geometry or geography column. The base implementation stores EWKT as TEXT; PostGIS uses geometry types.
+  function getSpatialType(geometryType: string?, srid: number?, geography: boolean = false): string
+    return "TEXT"
+  end
+
+  --- Returns whether the platform has spatial types and functions. PostGIS returns true.
+  function supportsSpatial(): boolean
+    return false
+  end
+
+  --- Returns the SQL that converts a geometry parameter placeholder into a spatial value.
+  function getSpatialParameterSql(placeholder: string, geography: boolean = false): string
+    return placeholder
+  end
+
+  --- Returns the SQL of a spatial function call like ST_Intersects.
+  function getSpatialFunctionSql(functionName: string, args: string[]): string
+    return functionName .. "(" .. table.concat(args, ", ") .. ")"
+  end
+
+  --- Returns the statement that enables spatial support, or nil if nothing is needed.
+  function getSpatialExtensionSql(): string?
+    return nil
+  end
+
   --- Converts a boolean into a query value.
   function convertBooleanToDatabase(value: boolean): any
     return value
@@ -145,10 +170,15 @@ export abstract class Platform
     return false
   end
 
-  --- Returns the statement that creates an index unless it exists.
-  function getCreateIndexSql(indexName: string, quotedTable: string, quotedColumns: string[], unique: boolean = false): string
+  --- Returns the statement that creates an index unless it exists. The optional method is passed to the database, for example "GIST".
+  function getCreateIndexSql(indexName: string, quotedTable: string, quotedColumns: string[], unique: boolean = false, method: string? = nil): string
     local keyword = unique and "CREATE UNIQUE INDEX IF NOT EXISTS " or "CREATE INDEX IF NOT EXISTS "
-    return keyword .. self:quoteIdentifier(indexName) .. " ON " .. quotedTable .. " (" .. table.concat(quotedColumns, ", ") .. ")"
+    local methodSql = ""
+    if method ~= nil then
+      methodSql = " USING " .. string.upper(method)
+    end
+
+    return keyword .. self:quoteIdentifier(indexName) .. " ON " .. quotedTable .. methodSql .. " (" .. table.concat(quotedColumns, ", ") .. ")"
   end
 
   --- Returns the query listing all tables of the current database. The table name is returned in a column named "name".
@@ -292,6 +322,10 @@ export class SQLitePlatform extends Platform
     return { "PRAGMA foreign_keys = ON" }
   end
 
+  override function getCreateIndexSql(indexName: string, quotedTable: string, quotedColumns: string[], unique: boolean = false, method: string? = nil): string
+    return super:getCreateIndexSql(indexName, quotedTable, quotedColumns, unique, nil)
+  end
+
   override function getListTablesSql(): string
     return "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
   end
@@ -396,7 +430,11 @@ export class MySQLPlatform extends Platform
     return "ALTER TABLE " .. quotedTable .. " ADD " .. columnDefinition
   end
 
-  override function getCreateIndexSql(indexName: string, quotedTable: string, quotedColumns: string[], unique: boolean = false): string
+  override function getCreateIndexSql(indexName: string, quotedTable: string, quotedColumns: string[], unique: boolean = false, method: string? = nil): string
+    if method ~= nil and string.upper(method) == "GIST" then
+      return "CREATE SPATIAL INDEX " .. self:quoteIdentifier(indexName) .. " ON " .. quotedTable .. " (" .. table.concat(quotedColumns, ", ") .. ")"
+    end
+
     local keyword = unique and "CREATE UNIQUE INDEX " or "CREATE INDEX "
     return keyword .. self:quoteIdentifier(indexName) .. " ON " .. quotedTable .. " (" .. table.concat(quotedColumns, ", ") .. ")"
   end
@@ -435,6 +473,35 @@ export class PostgreSQLPlatform extends Platform
 
   override function getJsonType(): string
     return "JSONB"
+  end
+
+  override function getSpatialType(geometryType: string?, srid: number?, geography: boolean = false): string
+    local base = geography and "geography" or "geometry"
+    if geometryType == nil then
+      return base
+    end
+
+    if srid ~= nil and srid > 0 then
+      return base .. "(" .. geometryType .. ", " .. math.floor(srid) .. ")"
+    end
+
+    return base .. "(" .. geometryType .. ")"
+  end
+
+  override function supportsSpatial(): boolean
+    return true
+  end
+
+  override function getSpatialParameterSql(placeholder: string, geography: boolean = false): string
+    if geography then
+      return "ST_GeogFromText(" .. placeholder .. ")"
+    end
+
+    return "ST_GeomFromEWKT(" .. placeholder .. ")"
+  end
+
+  override function getSpatialExtensionSql(): string?
+    return "CREATE EXTENSION IF NOT EXISTS postgis"
   end
 
   override function convertDateTimeToDatabase(value: DateTime): any

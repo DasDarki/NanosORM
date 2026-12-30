@@ -25,6 +25,9 @@ declare interface NanosORMColumnMetadata
     precision: number?
     scale: number?
     currency: string?
+    geometryType: string?
+    srid: number?
+    geography: boolean
     columnType: any
 end
 
@@ -61,6 +64,14 @@ declare interface NanosORMEntityBuilder
     method nullable(flag: boolean?): NanosORMEntityBuilder
     --- Sets the currency code of the last column.
     method currency(code: string): NanosORMEntityBuilder
+    --- Sets the spatial reference identifier of the last spatial column.
+    method srid(value: number): NanosORMEntityBuilder
+    --- Sets the geometry type of the last spatial column, for example "Point".
+    method geometryType(value: string): NanosORMEntityBuilder
+    --- Makes the last spatial column a PostGIS geography instead of a geometry.
+    method geography(flag: boolean?): NanosORMEntityBuilder
+    --- Sets the geometry type, SRID and geography flag of the last spatial column.
+    method spatial(geometryType: string, srid: number?, geography: boolean?): NanosORMEntityBuilder
     --- Marks the last column as deletion time of soft deleted entities.
     method softDelete(): NanosORMEntityBuilder
     --- Marks the last integer column as version number for optimistic locking.
@@ -100,7 +111,9 @@ declare interface NanosORMEntityBuilder
     --- Sets the order of loaded items of the last to-many relation.
     method orderBy(...entries: string): NanosORMEntityBuilder
     --- Adds an index over the given fields, for example index({ "guild", "rank" }).
-    method index(fields: string[], name: string?): NanosORMEntityBuilder
+    method index(fields: string[], name: string?, method: string?): NanosORMEntityBuilder
+    --- Adds a spatial index (GiST on PostgreSQL and MySQL) over the given fields.
+    method spatialIndex(fields: string[], name: string?): NanosORMEntityBuilder
     --- Adds a unique constraint over the given fields.
     method uniqueConstraint(fields: string[], name: string?): NanosORMEntityBuilder
     --- Resolves the column types, registers the mapping and returns the class table.
@@ -252,6 +265,22 @@ declare interface NanosORMExpr
     function anyOf(...criteria: any): any
     function allOf(...criteria: any): any
     function negate(criteria: any): any
+    function intersects(geometry: any): any
+    function within(geometry: any): any
+    function contains(geometry: any): any
+    function coveredBy(geometry: any): any
+    function covers(geometry: any): any
+    function disjoint(geometry: any): any
+    function touches(geometry: any): any
+    function crosses(geometry: any): any
+    function overlaps(geometry: any): any
+    function spatialEquals(geometry: any): any
+    function dwithin(geometry: any, distance: number): any
+    function withinDistance(geometry: any, distance: number): any
+    function distanceLt(geometry: any, distance: number): any
+    function distanceLte(geometry: any, distance: number): any
+    function distanceGt(geometry: any, distance: number): any
+    function distanceGte(geometry: any, distance: number): any
 end
 
 --- Creates the aggregate functions of Repository.aggregate.
@@ -312,6 +341,15 @@ declare interface NanosORMStatic
     Uuid: any
     SteamId: any
     Json: any
+    Geometry: any
+    GeometryType: any
+    Point: any
+    LineString: any
+    Polygon: any
+    MultiPoint: any
+    MultiLineString: any
+    MultiPolygon: any
+    GeometryCollection: any
     GenerationStrategy: any
     EnumStorage: any
     StringColumn: any
@@ -331,6 +369,8 @@ declare interface NanosORMStatic
     VectorColumn: any
     RotatorColumn: any
     ColorColumn: any
+    GeometryColumn: any
+    GeographyColumn: any
     Connection: any
     QueryParams: any
     NanosDriver: any

@@ -23,7 +23,10 @@ export local annotation = {
         scale = { type = "number", required = false },
         unique = { type = "boolean", required = false },
         nullable = { type = "boolean", required = false },
-        currency = { type = "string", required = false }
+        currency = { type = "string", required = false },
+        srid = { type = "number", required = false },
+        geometryType = { type = "string", required = false },
+        geography = { type = "boolean", required = false }
     }
 }
 
@@ -34,6 +37,10 @@ export function apply(target, args)
 
     if args.scale ~= nil and args.precision == nil then
         error("@Column scale needs a precision")
+    end
+
+    if args.srid ~= nil and (args.srid < 0 or args.srid ~= math.floor(args.srid)) then
+        error("@Column srid has to be a non-negative integer")
     end
 
     return target

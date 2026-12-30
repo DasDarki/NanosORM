@@ -1,0 +1,81 @@
+import { ColumnType } from "../ColumnType"
+import { Platform } from "../../dbal/Platform"
+import { Geometry } from "../Geometry"
+
+--- Stores a Geometry in a PostGIS geometry column. Other databases fall back to TEXT and keep the EWKT representation.
+--- The geometry type and SRID narrow the PostGIS column, for example "Point" and 4326 become geometry(Point, 4326).
+export class GeometryColumn implements ColumnType<Geometry>
+
+  local _geometryType: string? = nil
+  local _srid: number = 4326
+  local _geography: boolean = false
+
+  constructor(geometryType: string? = nil, srid: number? = 4326, geography: boolean = false)
+    self._geometryType = geometryType
+    self._srid = srid ?? 4326
+    self._geography = geography
+  end
+
+  function getSqlType(platform: Platform): string
+    return platform:getSpatialType(self._geometryType, self._srid, self._geography)
+  end
+
+  function toDatabase(value: Geometry, platform: Platform): any
+    if type(value) ~= "table" then
+      local parsed = Geometry.fromDatabase(tostring(value), self._srid)
+      if parsed ~= nil then
+        return parsed:toEwkt()
+      end
+
+      return tostring(value)
+    end
+
+    local anyValue: any = value
+    if anyValue.X ~= nil and anyValue.Y ~= nil then
+      local includeZ = self._geometryType == "PointZ" or self._geometryType == "PointZM"
+      return Geometry.fromVector(anyValue as Vector, self._srid, includeZ):toEwkt()
+    end
+
+    return value:toEwkt()
+  end
+
+  function fromDatabase(raw: any, platform: Platform): Geometry?
+    if raw == nil then
+      return nil
+    end
+
+    if raw is Geometry then
+      return raw as Geometry
+    end
+
+    return Geometry.fromDatabase(tostring(raw), self._srid)
+  end
+
+  --- Returns the declared geometry type, nil for any geometry.
+  function getGeometryType(): string?
+    return self._geometryType
+  end
+
+  --- Returns the SRID of the column.
+  function getSrid(): number
+    return self._srid
+  end
+
+  --- Returns whether the column is a PostGIS geography instead of a geometry.
+  function isGeography(): boolean
+    return self._geography
+  end
+
+  --- Returns whether this column stores spatial values.
+  function isSpatial(): boolean
+    return true
+  end
+end
+
+--- Stores a Geometry in a PostGIS geography column, which measures distances and comparisons in meters on the ellipsoid.
+export class GeographyColumn extends GeometryColumn
+
+  constructor(geometryType: string? = nil, srid: number? = 4326)
+    super(geometryType, srid, true)
+  end
+end

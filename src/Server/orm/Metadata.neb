@@ -45,6 +45,15 @@ export class ColumnMetadata
   --- The currency code for money columns.
   currency: string? = nil
 
+  --- The geometry type of a spatial column, for example "Point", "Polygon" or nil for any geometry.
+  geometryType: string? = nil
+
+  --- The spatial reference identifier of a spatial column, 4326 by default.
+  srid: number? = nil
+
+  --- Whether a spatial column stores a PostGIS geography instead of a geometry.
+  geography: boolean = false
+
   --- Whether the column holds the deletion time of soft deleted entities.
   isSoftDelete: boolean = false
 
@@ -88,6 +97,9 @@ export class ColumnMetadata
     result.precision = self.precision
     result.scale = self.scale
     result.currency = self.currency
+    result.geometryType = self.geometryType
+    result.srid = self.srid
+    result.geography = self.geography
     result.columnType = self.columnType
     return result
   end
@@ -566,10 +578,14 @@ export class IndexMetadata
   --- The explicit name, if any. Without it the name is derived from the table and columns.
   name: string? = nil
 
-  constructor(fields: string[], unique: boolean, name: string?)
+  --- The index method passed to the database, for example "GIST" for a spatial index.
+  method: string? = nil
+
+  constructor(fields: string[], unique: boolean, name: string?, method: string? = nil)
     self.fields = fields
     self.unique = unique
     self.name = name
+    self.method = method
   end
 
   --- Returns the column names of the fields on the given entity.
@@ -710,6 +726,23 @@ export class EntityMetadata
   --- Returns the columns of the table: the columns of the entity followed by the columns of its embedded fields. Foreign keys are not included.
   function getTableColumns(): ColumnMetadata[]
     return self._tableColumns
+  end
+
+  --- Returns the columns of the table that store spatial geometry or geography values.
+  function getSpatialColumns(): ColumnMetadata[]
+    local result: ColumnMetadata[] = {}
+    for _, column in ipairs(self._tableColumns) do
+      local columnType: any = column.columnType
+      local isSpatialColumn = columnType ~= nil and type(columnType.isSpatial) == "function" and columnType:isSpatial() == true
+      if isSpatialColumn or column.geometryType ~= nil or column.geography or column.typeRef == "Geometry" or column.typeRef == "geometry"
+        or column.typeRef == "GeometryCollection" or column.typeRef == "Point" or column.typeRef == "LineString"
+        or column.typeRef == "Polygon" or column.typeRef == "MultiPoint" or column.typeRef == "MultiLineString"
+        or column.typeRef == "MultiPolygon" or column.typeRef == "Geography" or column.typeRef == "geography" then
+        table.insert(result, column)
+      end
+    end
+
+    return result
   end
 
   --- Makes this entity the root of a single table inheritance hierarchy with the given discriminator column.

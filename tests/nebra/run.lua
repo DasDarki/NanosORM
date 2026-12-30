@@ -1,5 +1,5 @@
 Package.Require("init.lua")
-for _, name in ipairs({ "Index", "Embed", "Sti" }) do
+for _, name in ipairs({ "Index", "Embed", "Sti", "Spatial" }) do
   local module = dofile(NEBRA_OUT .. "/Server/" .. name .. ".lua")
   local database = name .. ".db"
   os.remove(database)

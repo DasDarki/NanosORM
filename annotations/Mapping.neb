@@ -1,6 +1,9 @@
 local BUILTIN_TYPES: { [string]: boolean } = {
     DateTime = true, Duration = true, Decimal = true, Money = true, Uuid = true,
-    SteamId = true, Json = true, Vector = true, Rotator = true, Color = true
+    SteamId = true, Json = true, Vector = true, Rotator = true, Color = true,
+    Geometry = true, GeometryCollection = true, Point = true, LineString = true,
+    Polygon = true, MultiPoint = true, MultiLineString = true, MultiPolygon = true,
+    Geography = true, geography = true
 }
 
 local PRIMITIVE_TYPES: { [string]: string } = {
@@ -9,7 +12,7 @@ local PRIMITIVE_TYPES: { [string]: string } = {
     PrimitiveBoolean = "boolean"
 }
 
-local COLUMN_PARAMS = { "name", "type", "length", "precision", "scale", "unique", "nullable", "currency" }
+local COLUMN_PARAMS = { "name", "type", "length", "precision", "scale", "unique", "nullable", "currency", "srid", "geometryType", "geography" }
 local ID_PARAMS = { "strategy" }
 
 local RELATION_PARAMS: { [string]: string[] } = {
@@ -19,11 +22,59 @@ local RELATION_PARAMS: { [string]: string[] } = {
     ManyToMany = { "target", "mappedBy", "inversedBy", "joinTable", "joinColumn", "inverseJoinColumn", "orderBy", "cascade", "fetch" }
 }
 
+local SPATIAL_TYPES: { [string]: boolean } = {
+    Geometry = true, GeometryCollection = true, Point = true, LineString = true,
+    Polygon = true, MultiPoint = true, MultiLineString = true, MultiPolygon = true,
+    Geography = true, geography = true
+}
+
+local function isSpatialField(field)
+    if field == nil or field.typeAnnotation == nil then
+        return false
+    end
+
+    local typeRef = field.typeAnnotation
+    if typeRef.__kind == "NullableTypeRef" then
+        typeRef = typeRef.innerType
+    end
+
+    if typeRef ~= nil and typeRef.__kind == "NamedTypeRef" then
+        return SPATIAL_TYPES[typeRef.name.name] == true
+    end
+
+    return false
+end
+
+local function findField(target, fieldName)
+    for _, field in ipairs(target.fields or {}) do
+        if field.name.name == fieldName then
+            return field
+        end
+    end
+
+    return nil
+end
+
+local function allSpatialFields(target, fields)
+    if #fields == 0 then
+        return false
+    end
+
+    for _, fieldName in ipairs(fields) do
+        if not isSpatialField(findField(target, fieldName)) then
+            return false
+        end
+    end
+
+    return true
+end
+
 local INDEX_PARAMS = { "fields", "name" }
 
 local INDEX_METHODS: { [string]: string } = {
     Index = "index",
-    UniqueConstraint = "uniqueConstraint"
+    UniqueConstraint = "uniqueConstraint",
+    SpatialIndex = "spatialIndex"
 }
 
 local RELATION_METHODS: { [string]: string } = {
@@ -359,6 +410,18 @@ export function mapClass(chain, target, isEntity)
             if column.currency ~= nil then
                 chain = ir.methodCall(chain, "currency", { ir.stringLiteral(column.currency) })
             end
+
+            if column.srid ~= nil then
+                chain = ir.methodCall(chain, "srid", { ir.numberLiteral(column.srid) })
+            end
+
+            if column.geometryType ~= nil then
+                chain = ir.methodCall(chain, "geometryType", { ir.stringLiteral(column.geometryType) })
+            end
+
+            if column.geography ~= nil then
+                chain = ir.methodCall(chain, "geography", { ir.boolLiteral(column.geography) })
+            end
         end
     end
 
@@ -372,7 +435,13 @@ export function mapClass(chain, target, isEntity)
                 error("@" .. kind .. " on the class '" .. className .. "' needs fields")
             end
 
-            chain = indexCall(chain, kind, fieldNames(values.fields), values.name)
+            local fields = fieldNames(values.fields)
+            local methodKind = kind
+            if kind == "Index" and allSpatialFields(target, fields) then
+                methodKind = "SpatialIndex"
+            end
+
+            chain = indexCall(chain, methodKind, fields, values.name)
         end
     end
 
@@ -383,7 +452,12 @@ export function mapClass(chain, target, isEntity)
                 error("The embeddable '" .. className .. "' cannot have indexes, declare them on the embedding entity")
             elseif INDEX_METHODS[kind] ~= nil then
                 local values = readArgs(annotationNode, INDEX_PARAMS)
-                chain = indexCall(chain, kind, { field.name.name }, values.name)
+                local methodKind = kind
+                if kind == "Index" and isSpatialField(field) then
+                    methodKind = "SpatialIndex"
+                end
+
+                chain = indexCall(chain, methodKind, { field.name.name }, values.name)
             end
         end
     end

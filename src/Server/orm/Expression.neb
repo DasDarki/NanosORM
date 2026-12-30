@@ -7,6 +7,7 @@ export enum ExpressionKind
   Like = "like"
   Group = "group"
   Not = "not"
+  Spatial = "spatial"
 end
 
 --- A condition in criteria that is more than a plain equality.
@@ -29,6 +30,9 @@ export class Expression
 
   --- Whether a like condition ignores the case.
   caseInsensitive: boolean = false
+
+  --- The SQL function of a spatial condition, for example "ST_Intersects" or "ST_DWithin".
+  functionName: string = ""
 
   --- The criteria tables of group and not conditions.
   children: any[] = {}
@@ -75,6 +79,33 @@ local function group(comparison: string, criteria: any[]): Expression
   local expression = new Expression(ExpressionKind.Group)
   expression.comparison = comparison
   expression.children = criteria
+  return expression
+end
+
+local function spatial(functionName: string, geometry: any): Expression
+  if geometry == nil then
+    error("A spatial condition needs a geometry", 3)
+  end
+
+  local expression = new Expression(ExpressionKind.Spatial)
+  expression.functionName = functionName
+  expression.values = { geometry }
+  return expression
+end
+
+local function spatialDistance(functionName: string, geometry: any, distance: number, comparison: string = ""): Expression
+  if geometry == nil then
+    error("A spatial condition needs a geometry", 4)
+  end
+
+  if distance == nil then
+    error("A spatial condition needs a distance", 4)
+  end
+
+  local expression = new Expression(ExpressionKind.Spatial)
+  expression.functionName = functionName
+  expression.comparison = comparison
+  expression.values = { geometry, distance }
   return expression
 end
 
@@ -193,6 +224,86 @@ export class Expr
     local expression = new Expression(ExpressionKind.Not)
     expression.children = { criteria }
     return expression
+  end
+
+  --- Matches spatial values that intersect the given geometry, using ST_Intersects on PostGIS.
+  static function intersects(geometry: any): Expression
+    return spatial("ST_Intersects", geometry)
+  end
+
+  --- Matches spatial values that are within the given geometry, using ST_Within on PostGIS.
+  static function within(geometry: any): Expression
+    return spatial("ST_Within", geometry)
+  end
+
+  --- Matches spatial values that contain the given geometry, using ST_Contains on PostGIS.
+  static function contains(geometry: any): Expression
+    return spatial("ST_Contains", geometry)
+  end
+
+  --- Matches spatial values covered by the given geometry, using ST_CoveredBy on PostGIS.
+  static function coveredBy(geometry: any): Expression
+    return spatial("ST_CoveredBy", geometry)
+  end
+
+  --- Matches spatial values that cover the given geometry, using ST_Covers on PostGIS.
+  static function covers(geometry: any): Expression
+    return spatial("ST_Covers", geometry)
+  end
+
+  --- Matches spatial values that are disjoint from the given geometry, using ST_Disjoint on PostGIS.
+  static function disjoint(geometry: any): Expression
+    return spatial("ST_Disjoint", geometry)
+  end
+
+  --- Matches spatial values that touch the given geometry, using ST_Touches on PostGIS.
+  static function touches(geometry: any): Expression
+    return spatial("ST_Touches", geometry)
+  end
+
+  --- Matches spatial values that cross the given geometry, using ST_Crosses on PostGIS.
+  static function crosses(geometry: any): Expression
+    return spatial("ST_Crosses", geometry)
+  end
+
+  --- Matches spatial values that overlap the given geometry, using ST_Overlaps on PostGIS.
+  static function overlaps(geometry: any): Expression
+    return spatial("ST_Overlaps", geometry)
+  end
+
+  --- Matches spatial values equal to the given geometry, using ST_Equals on PostGIS.
+  static function spatialEquals(geometry: any): Expression
+    return spatial("ST_Equals", geometry)
+  end
+
+  --- Matches spatial values within the given distance of the geometry, using ST_DWithin on PostGIS.
+  static function dwithin(geometry: any, distance: number): Expression
+    return spatialDistance("ST_DWithin", geometry, distance)
+  end
+
+  --- Matches spatial values within the given distance of the geometry. Alias of dwithin.
+  static function withinDistance(geometry: any, distance: number): Expression
+    return spatialDistance("ST_DWithin", geometry, distance)
+  end
+
+  --- Matches spatial values whose distance to the geometry is less than the given distance.
+  static function distanceLt(geometry: any, distance: number): Expression
+    return spatialDistance("ST_Distance", geometry, distance, "<")
+  end
+
+  --- Matches spatial values whose distance to the geometry is less than or equal to the given distance.
+  static function distanceLte(geometry: any, distance: number): Expression
+    return spatialDistance("ST_Distance", geometry, distance, "<=")
+  end
+
+  --- Matches spatial values whose distance to the geometry is greater than the given distance.
+  static function distanceGt(geometry: any, distance: number): Expression
+    return spatialDistance("ST_Distance", geometry, distance, ">")
+  end
+
+  --- Matches spatial values whose distance to the geometry is greater than or equal to the given distance.
+  static function distanceGte(geometry: any, distance: number): Expression
+    return spatialDistance("ST_Distance", geometry, distance, ">=")
   end
 end
 

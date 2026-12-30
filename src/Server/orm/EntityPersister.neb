@@ -810,9 +810,30 @@ export class EntityPersister
     elseif kind == ExpressionKind.Like then
       local pattern = params:add(tostring(expression.values[1]))
       return self._connection:getPlatform():getLikeSql(quoted, pattern, expression.negated, expression.caseInsensitive)
+    elseif kind == ExpressionKind.Spatial then
+      return self:spatialCondition(column, quoted, expression, params)
     end
 
     error("Expr.anyOf, Expr.allOf and Expr.negate combine criteria tables and cannot be used as value of " .. quoted, 6)
+  end
+
+  local function spatialCondition(column: ColumnMetadata?, quoted: string, expression: Expression, params: QueryParams): string
+    local platform = self._connection:getPlatform()
+    local geometryParam = self:parameter(column, expression.values[1], params)
+    local geography = column ~= nil and column.geography
+    local geometrySql = platform:getSpatialParameterSql(geometryParam, geography)
+    if expression.comparison ~= "" then
+      local distanceParam = params:add(expression.values[2])
+      local call = platform:getSpatialFunctionSql(expression.functionName, { quoted, geometrySql })
+      return call .. " " .. expression.comparison .. " " .. distanceParam
+    end
+
+    local args: string[] = { quoted, geometrySql }
+    if expression.values[2] ~= nil then
+      table.insert(args, params:add(expression.values[2]))
+    end
+
+    return platform:getSpatialFunctionSql(expression.functionName, args)
   end
 
   local function inCondition(column: ColumnMetadata?, quoted: string, values: any[], negated: boolean, params: QueryParams): string

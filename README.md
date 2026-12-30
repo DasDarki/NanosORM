@@ -52,8 +52,35 @@ end)
 - Criteria with operators and relation paths, a query builder, aggregates and native SQL
 - Transactions like Doctrine, nested and with a timeout, optimistic locking and soft delete
 - Value types for nanos world servers: `DateTime`, `Duration`, `Decimal`, `Money`, `Uuid`, `SteamId`, `Json`, `Vector`, `Rotator`, `Color`
+- PostGIS spatial support with `Geometry`, `Point`, `LineString`, `Polygon`, multi geometries and `GeometryCollection`, geometry and
+  geography columns with SRID, spatial predicates and distance conditions in `Expr`, and GiST indexes via `spatialIndex`
 - Schema creation, automatic migration and versioned migrations with a server console command
 - Lifecycle events and per package scoping when several packages use the ORM on one server
+
+### Spatial fields
+
+```nebra
+@Entity
+class PlaceModel extends Model
+  @Id
+  placeID: Uuid? = nil
+
+  @Column(type = "Point", srid = 4326)
+  location: Geometry = Geometry.point(0, 0)
+
+  @Column(type = "Geometry", srid = 4326, geometryType = "Polygon")
+  area: Geometry? = nil
+end
+
+local nearby = await em:getRepository(PlaceModel):findBy({
+  location = Expr.dwithin(Geometry.point(playerX, playerY), 50)
+})
+```
+
+On PostgreSQL the columns become `geometry(Point, 4326)` and use PostGIS functions and GiST indexes, on SQLite they store EWKT as text.
+Use `geography = true` or `Geography` for PostGIS geography columns. `Geometry.fromWkt`, `Geometry.fromEwkt` and `Geometry.fromHex`
+parse geometry values, and `toWkt` and `toEwkt` serialize them. `Geometry.fromVector` and `Geometry.fromVector3D` create a Point
+from a nanos world `Vector`, `toVector` converts a Point back, and geometry columns also accept a `Vector` when writing.
 
 ## Documentation
 

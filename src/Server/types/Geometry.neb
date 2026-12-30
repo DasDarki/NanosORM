@@ -1,0 +1,1131 @@
+--- The kind of a geometry, named like in WKT and PostGIS.
+export enum GeometryType
+  Point = "Point"
+  LineString = "LineString"
+  Polygon = "Polygon"
+  MultiPoint = "MultiPoint"
+  MultiLineString = "MultiLineString"
+  MultiPolygon = "MultiPolygon"
+  GeometryCollection = "GeometryCollection"
+end
+
+local function isGeometryType(value: string): boolean
+  local upper = string.upper(value)
+  return upper == "POINT"
+    or upper == "LINESTRING"
+    or upper == "POLYGON"
+    or upper == "MULTIPOINT"
+    or upper == "MULTILINESTRING"
+    or upper == "MULTIPOLYGON"
+    or upper == "GEOMETRYCOLLECTION"
+end
+
+local function canonicalGeometryType(value: string): string
+  local upper = string.upper(value)
+  if upper == "POINT" then
+    return GeometryType.Point
+  elseif upper == "LINESTRING" then
+    return GeometryType.LineString
+  elseif upper == "POLYGON" then
+    return GeometryType.Polygon
+  elseif upper == "MULTIPOINT" then
+    return GeometryType.MultiPoint
+  elseif upper == "MULTILINESTRING" then
+    return GeometryType.MultiLineString
+  elseif upper == "MULTIPOLYGON" then
+    return GeometryType.MultiPolygon
+  end
+
+  return GeometryType.GeometryCollection
+end
+
+local function trim(text: string): string
+  local result = string.gsub(text, "^%s+", "")
+  result = string.gsub(result, "%s+$", "")
+  return result
+end
+
+local function formatNumber(value: number): string
+  if value == 0 then
+    return "0"
+  end
+
+  local text = string.format("%.15g", value)
+  return text
+end
+
+local function skipWhitespace(text: string, pos: number): number
+  local start = string.find(text, "[^%s]", pos)
+  if start == nil then
+    return #text + 1
+  end
+
+  return start
+end
+
+local function expectCharacter(text: string, pos: number, character: string): number?
+  local current = skipWhitespace(text, pos)
+  if string.sub(text, current, current) ~= character then
+    return nil
+  end
+
+  return current + 1
+end
+
+local function parseNumberToken(text: string, pos: number): (number?, number)
+  local current = skipWhitespace(text, pos)
+  local first, last = string.find(text, "^[+-]?%d+%.?%d*[eE]?[+-]?%d*", current)
+  if first == nil then
+    first, last = string.find(text, "^[+-]?%.%d+[eE]?[+-]?%d*", current)
+  end
+
+  if first == nil or last == nil then
+    return nil, pos
+  end
+
+  local value = tonumber(string.sub(text, first, last))
+  if value == nil then
+    return nil, pos
+  end
+
+  return value, last + 1
+end
+
+local function parseCoordinate(text: string, pos: number): (number[]?, number)
+  local values: number[] = {}
+  local current = skipWhitespace(text, pos)
+  while true do
+    local value, nextPos = parseNumberToken(text, current)
+    if value == nil then
+      break
+    end
+
+    table.insert(values, value)
+    current = skipWhitespace(text, nextPos)
+    local character = string.sub(text, current, current)
+    if character == "," or character == ")" or character == "" then
+      break
+    end
+  end
+
+  if #values < 2 then
+    return nil, pos
+  end
+
+  return values, current
+end
+
+local function parseCoordinateSequence(text: string, pos: number): (number[][]?, number)
+  local current = expectCharacter(text, pos, "(")
+  if current == nil then
+    return nil, pos
+  end
+
+  local coordinates: number[][] = {}
+  while true do
+    local coordinate, nextPos = parseCoordinate(text, current)
+    if coordinate == nil then
+      return nil, pos
+    end
+
+    table.insert(coordinates, coordinate)
+    current = skipWhitespace(text, nextPos)
+    local character = string.sub(text, current, current)
+    if character == "," then
+      current = current + 1
+    elseif character == ")" then
+      current = current + 1
+      break
+    else
+      return nil, pos
+    end
+  end
+
+  return coordinates, current
+end
+
+local function parsePolygonData(text: string, pos: number): (number[][][]?, number)
+  local current = expectCharacter(text, pos, "(")
+  if current == nil then
+    return nil, pos
+  end
+
+  local rings: number[][][] = {}
+  while true do
+    local ring, nextPos = parseCoordinateSequence(text, current)
+    if ring == nil then
+      return nil, pos
+    end
+
+    table.insert(rings, ring)
+    current = skipWhitespace(text, nextPos)
+    local character = string.sub(text, current, current)
+    if character == "," then
+      current = current + 1
+    elseif character == ")" then
+      current = current + 1
+      break
+    else
+      return nil, pos
+    end
+  end
+
+  return rings, current
+end
+
+local function parseMultiPointData(text: string, pos: number): (number[][]?, number)
+  local current = expectCharacter(text, pos, "(")
+  if current == nil then
+    return nil, pos
+  end
+
+  local points: number[][] = {}
+  while true do
+    current = skipWhitespace(text, current)
+    local character = string.sub(text, current, current)
+    local point: number[]? = nil
+    if character == "(" then
+      local pointList, nextPos = parseCoordinateSequence(text, current)
+      if pointList == nil or #pointList ~= 1 then
+        return nil, pos
+      end
+
+      point = pointList[1]
+      current = nextPos
+    else
+      local parsed, nextPos = parseCoordinate(text, current)
+      if parsed == nil then
+        return nil, pos
+      end
+
+      point = parsed
+      current = nextPos
+    end
+
+    table.insert(points, point as number[])
+    current = skipWhitespace(text, current)
+    character = string.sub(text, current, current)
+    if character == "," then
+      current = current + 1
+    elseif character == ")" then
+      current = current + 1
+      break
+    else
+      return nil, pos
+    end
+  end
+
+  return points, current
+end
+
+local function parseMultiLineStringData(text: string, pos: number): (number[][][]?, number)
+  local current = expectCharacter(text, pos, "(")
+  if current == nil then
+    return nil, pos
+  end
+
+  local lines: number[][][] = {}
+  while true do
+    local line, nextPos = parseCoordinateSequence(text, current)
+    if line == nil then
+      return nil, pos
+    end
+
+    table.insert(lines, line)
+    current = skipWhitespace(text, nextPos)
+    local character = string.sub(text, current, current)
+    if character == "," then
+      current = current + 1
+    elseif character == ")" then
+      current = current + 1
+      break
+    else
+      return nil, pos
+    end
+  end
+
+  return lines, current
+end
+
+local function parseMultiPolygonData(text: string, pos: number): (number[][][][]?, number)
+  local current = expectCharacter(text, pos, "(")
+  if current == nil then
+    return nil, pos
+  end
+
+  local polygons: number[][][][] = {}
+  while true do
+    local polygon, nextPos = parsePolygonData(text, current)
+    if polygon == nil then
+      return nil, pos
+    end
+
+    table.insert(polygons, polygon)
+    current = skipWhitespace(text, nextPos)
+    local character = string.sub(text, current, current)
+    if character == "," then
+      current = current + 1
+    elseif character == ")" then
+      current = current + 1
+      break
+    else
+      return nil, pos
+    end
+  end
+
+  return polygons, current
+end
+
+local function parseDimensionFlags(kind: string, text: string, pos: number): (string, boolean, boolean, number)
+  local geometryType = string.upper(kind)
+  local hasZ = false
+  local hasM = false
+  local suffix = ""
+
+  if string.sub(geometryType, -2) == "ZM" and isGeometryType(string.sub(geometryType, 1, #geometryType - 2)) then
+    geometryType = string.sub(geometryType, 1, #geometryType - 2)
+    hasZ = true
+    hasM = true
+  elseif string.sub(geometryType, -1) == "Z" and isGeometryType(string.sub(geometryType, 1, #geometryType - 1)) then
+    geometryType = string.sub(geometryType, 1, #geometryType - 1)
+    hasZ = true
+  elseif string.sub(geometryType, -1) == "M" and isGeometryType(string.sub(geometryType, 1, #geometryType - 1)) then
+    geometryType = string.sub(geometryType, 1, #geometryType - 1)
+    hasM = true
+  else
+    local current = skipWhitespace(text, pos)
+    local first, last = string.find(text, "^[%a]+", current)
+    if first ~= nil and last ~= nil then
+      suffix = string.upper(string.sub(text, first, last))
+      if suffix == "Z" then
+        hasZ = true
+        pos = last + 1
+      elseif suffix == "M" then
+        hasM = true
+        pos = last + 1
+      elseif suffix == "ZM" then
+        hasZ = true
+        hasM = true
+        pos = last + 1
+      end
+    end
+  end
+
+  return geometryType, hasZ, hasM, pos
+end
+
+local function parseWktGeometry(text: string, pos: number, srid: number): (any?, number)
+  local current = skipWhitespace(text, pos)
+  local first, last = string.find(text, "^[%a_]+", current)
+  if first == nil or last == nil then
+    return nil, pos
+  end
+
+  local rawType = string.sub(text, first, last)
+  current = last + 1
+  local geometryType, hasZ, hasM, nextPos = parseDimensionFlags(rawType, text, current)
+  current = nextPos
+  if not isGeometryType(geometryType) then
+    return nil, pos
+  end
+
+  geometryType = canonicalGeometryType(geometryType)
+  current = skipWhitespace(text, current)
+  local wordStart, wordEnd = string.find(text, "^[%a]+", current)
+  if wordStart ~= nil and wordEnd ~= nil and string.upper(string.sub(text, wordStart, wordEnd)) == "EMPTY" then
+    current = wordEnd + 1
+    return { kind = geometryType, coordinates = {}, srid = srid, hasZ = hasZ, hasM = hasM }, current
+  end
+
+  if geometryType == GeometryType.GeometryCollection then
+    current = expectCharacter(text, current, "(") ?? 0
+    if current == 0 then
+      return nil, pos
+    end
+
+    local children: any[] = {}
+    while true do
+      local child, childPos = parseWktGeometry(text, current, srid)
+      if child == nil then
+        return nil, pos
+      end
+
+      table.insert(children, child)
+      current = skipWhitespace(text, childPos)
+      local character = string.sub(text, current, current)
+      if character == "," then
+        current = current + 1
+      elseif character == ")" then
+        current = current + 1
+        break
+      else
+        return nil, pos
+      end
+    end
+
+    return { kind = geometryType, coordinates = children, srid = srid, hasZ = hasZ, hasM = hasM }, current
+  end
+
+  local coordinates: any = nil
+  if geometryType == GeometryType.Point then
+    local sequence, sequencePos = parseCoordinateSequence(text, current)
+    if sequence == nil or #sequence ~= 1 then
+      return nil, pos
+    end
+
+    coordinates = sequence[1]
+    current = sequencePos
+  elseif geometryType == GeometryType.LineString then
+    local sequence, sequencePos = parseCoordinateSequence(text, current)
+    if sequence == nil then
+      return nil, pos
+    end
+
+    coordinates = sequence
+    current = sequencePos
+  elseif geometryType == GeometryType.Polygon then
+    local polygons, polygonsPos = parsePolygonData(text, current)
+    if polygons == nil then
+      return nil, pos
+    end
+
+    coordinates = polygons
+    current = polygonsPos
+  elseif geometryType == GeometryType.MultiPoint then
+    local points, pointsPos = parseMultiPointData(text, current)
+    if points == nil then
+      return nil, pos
+    end
+
+    coordinates = points
+    current = pointsPos
+  elseif geometryType == GeometryType.MultiLineString then
+    local lines, linesPos = parseMultiLineStringData(text, current)
+    if lines == nil then
+      return nil, pos
+    end
+
+    coordinates = lines
+    current = linesPos
+  elseif geometryType == GeometryType.MultiPolygon then
+    local polygons, polygonsPos = parseMultiPolygonData(text, current)
+    if polygons == nil then
+      return nil, pos
+    end
+
+    coordinates = polygons
+    current = polygonsPos
+  end
+
+  return { kind = geometryType, coordinates = coordinates, srid = srid, hasZ = hasZ, hasM = hasM }, current
+end
+
+local function parseWkt(text: string, defaultSrid: number): any?
+  local value = trim(text)
+  if value == "" then
+    return nil
+  end
+
+  local srid = defaultSrid
+  local upper = string.upper(value)
+  local _, prefixEnd = string.find(upper, "^SRID%s*=%s*%d+%s*%;")
+  if prefixEnd ~= nil then
+    local sridText = string.match(string.sub(upper, 1, prefixEnd), "SRID%s*=%s*(%d+)")
+    if sridText ~= nil then
+      srid = tonumber(sridText) ?? defaultSrid
+    end
+
+    value = string.sub(value, prefixEnd + 1)
+  end
+
+  local descriptor, nextPos = parseWktGeometry(value, 1, srid)
+  if descriptor == nil then
+    return nil
+  end
+
+  local remaining = skipWhitespace(value, nextPos)
+  if remaining <= #value then
+    return nil
+  end
+
+  return descriptor
+end
+
+local function readByte(data: string, pos: number): number?
+  local byte = string.byte(data, pos)
+  return byte
+end
+
+local function readUInt32(data: string, pos: number, little: boolean): (number?, number)
+  local first = readByte(data, pos)
+  local second = readByte(data, pos + 1)
+  local third = readByte(data, pos + 2)
+  local fourth = readByte(data, pos + 3)
+  if first == nil or second == nil or third == nil or fourth == nil then
+    return nil, pos
+  end
+
+  if little then
+    return first + second * 256 + third * 65536 + fourth * 16777216, pos + 4
+  end
+
+  return fourth + third * 256 + second * 65536 + first * 16777216, pos + 4
+end
+
+local function readDouble(data: string, pos: number, little: boolean): (number?, number)
+  local format = little and "<d" or ">d"
+  local ok, value, nextPos = pcall(string.unpack, format, data, pos)
+  if not ok or nextPos == nil then
+    return nil, pos
+  end
+
+  return value as number, nextPos as number
+end
+
+local function readWkbCoordinate(data: string, pos: number, little: boolean, dimensions: number): (number[]?, number)
+  local coordinate: number[] = {}
+  local current = pos
+  for index = 1, dimensions do
+    local value, nextPos = readDouble(data, current, little)
+    if value == nil then
+      return nil, pos
+    end
+
+    coordinate[index] = value
+    current = nextPos
+  end
+
+  return coordinate, current
+end
+
+local function parseWkbGeometry(data: string, pos: number, inheritedSrid: number): (any?, number)
+  local order = readByte(data, pos)
+  if order == nil then
+    return nil, pos
+  end
+
+  local little = order == 1
+  if not little and order ~= 0 then
+    return nil, pos
+  end
+
+  local rawType, typePos = readUInt32(data, pos + 1, little)
+  if rawType == nil then
+    return nil, pos
+  end
+
+  local current = typePos
+  local flags = rawType & 0xF0000000
+  local baseType = rawType & 0x0FFFFFFF
+  local hasZ = (flags & 0x80000000) ~= 0
+  local hasM = (flags & 0x40000000) ~= 0
+  local hasSrid = (flags & 0x20000000) ~= 0
+  if baseType >= 1000 then
+    local iso = baseType // 1000
+    if iso == 1 then
+      hasZ = true
+    elseif iso == 2 then
+      hasM = true
+    elseif iso == 3 then
+      hasZ = true
+      hasM = true
+    end
+
+    baseType = baseType % 1000
+  end
+
+  local srid = inheritedSrid
+  if hasSrid then
+    local sridValue, sridPos = readUInt32(data, current, little)
+    if sridValue == nil then
+      return nil, pos
+    end
+
+    srid = sridValue
+    current = sridPos
+  end
+
+  local dimensions = 2
+  if hasZ then
+    dimensions = dimensions + 1
+  end
+
+  if hasM then
+    dimensions = dimensions + 1
+  end
+
+  if baseType == 1 then
+    local coordinate, nextPos = readWkbCoordinate(data, current, little, dimensions)
+    if coordinate == nil then
+      return nil, pos
+    end
+
+    local empty = true
+    for _, value in ipairs(coordinate) do
+      if value == value then
+        empty = false
+        break
+      end
+    end
+
+    if empty then
+      coordinate = {}
+    end
+
+    return { kind = GeometryType.Point, coordinates = coordinate, srid = srid, hasZ = hasZ, hasM = hasM }, nextPos
+  elseif baseType == 2 or baseType == 3 then
+    local count, countPos = readUInt32(data, current, little)
+    if count == nil then
+      return nil, pos
+    end
+
+    current = countPos
+    if baseType == 2 then
+      local coordinates: number[][] = {}
+      for _ = 1, count do
+        local coordinate, coordinatePos = readWkbCoordinate(data, current, little, dimensions)
+        if coordinate == nil then
+          return nil, pos
+        end
+
+        table.insert(coordinates, coordinate)
+        current = coordinatePos
+      end
+
+      return { kind = GeometryType.LineString, coordinates = coordinates, srid = srid, hasZ = hasZ, hasM = hasM }, current
+    end
+
+    local rings: number[][][] = {}
+    for _ = 1, count do
+      local pointCount, pointCountPos = readUInt32(data, current, little)
+      if pointCount == nil then
+        return nil, pos
+      end
+
+      current = pointCountPos
+      local ring: number[][] = {}
+      for _ = 1, pointCount do
+        local coordinate, coordinatePos = readWkbCoordinate(data, current, little, dimensions)
+        if coordinate == nil then
+          return nil, pos
+        end
+
+        table.insert(ring, coordinate)
+        current = coordinatePos
+      end
+
+      table.insert(rings, ring)
+    end
+
+    return { kind = GeometryType.Polygon, coordinates = rings, srid = srid, hasZ = hasZ, hasM = hasM }, current
+  elseif baseType >= 4 and baseType <= 7 then
+    local count, countPos = readUInt32(data, current, little)
+    if count == nil then
+      return nil, pos
+    end
+
+    current = countPos
+    local children: any[] = {}
+    for _ = 1, count do
+      local child, childPos = parseWkbGeometry(data, current, srid)
+      if child == nil then
+        return nil, pos
+      end
+
+      table.insert(children, child)
+      current = childPos
+    end
+
+    if baseType == 4 then
+      local points: number[][] = {}
+      for _, child in ipairs(children) do
+        if child.kind ~= GeometryType.Point then
+          return nil, pos
+        end
+
+        table.insert(points, child.coordinates)
+      end
+
+      return { kind = GeometryType.MultiPoint, coordinates = points, srid = srid, hasZ = hasZ, hasM = hasM }, current
+    elseif baseType == 5 then
+      local lines: number[][][] = {}
+      for _, child in ipairs(children) do
+        if child.kind ~= GeometryType.LineString then
+          return nil, pos
+        end
+
+        table.insert(lines, child.coordinates)
+      end
+
+      return { kind = GeometryType.MultiLineString, coordinates = lines, srid = srid, hasZ = hasZ, hasM = hasM }, current
+    elseif baseType == 6 then
+      local polygons: number[][][][] = {}
+      for _, child in ipairs(children) do
+        if child.kind ~= GeometryType.Polygon then
+          return nil, pos
+        end
+
+        table.insert(polygons, child.coordinates)
+      end
+
+      return { kind = GeometryType.MultiPolygon, coordinates = polygons, srid = srid, hasZ = hasZ, hasM = hasM }, current
+    end
+
+    return { kind = GeometryType.GeometryCollection, coordinates = children, srid = srid, hasZ = hasZ, hasM = hasM }, current
+  end
+
+  return nil, pos
+end
+
+local function decodeHex(hex: string): string?
+  if #hex % 2 ~= 0 or string.match(hex, "^%x+$") == nil then
+    return nil
+  end
+
+  local bytes: string[] = {}
+  for index = 1, #hex, 2 do
+    local byte = tonumber(string.sub(hex, index, index + 1), 16)
+    if byte == nil then
+      return nil
+    end
+
+    table.insert(bytes, string.char(byte))
+  end
+
+  return table.concat(bytes)
+end
+
+local function parseWkb(data: string): any?
+  local descriptor = parseWkbGeometry(data, 1, 4326)
+  return descriptor
+end
+
+local function coordinateDimension(value: any): number
+  if type(value) ~= "table" or #value == 0 then
+    return 0
+  end
+
+  if type(value[1]) == "number" then
+    return #value
+  end
+
+  for _, item in ipairs(value) do
+    local dimension = coordinateDimension(item)
+    if dimension > 0 then
+      return dimension
+    end
+  end
+
+  return 0
+end
+
+local function encodeCoordinate(coordinate: number[]): string
+  local parts: string[] = {}
+  for _, value in ipairs(coordinate) do
+    table.insert(parts, formatNumber(value))
+  end
+
+  return table.concat(parts, " ")
+end
+
+local function encodeCoordinateList(coordinates: number[][]): string
+  local parts: string[] = {}
+  for _, coordinate in ipairs(coordinates) do
+    table.insert(parts, encodeCoordinate(coordinate))
+  end
+
+  return table.concat(parts, ", ")
+end
+
+local function encodePolygon(coordinates: number[][][]): string
+  local rings: string[] = {}
+  for _, ring in ipairs(coordinates) do
+    table.insert(rings, "(" .. encodeCoordinateList(ring) .. ")")
+  end
+
+  return "(" .. table.concat(rings, ", ") .. ")"
+end
+
+--- A geometry value stored in a PostGIS geometry or geography column. Serialized as EWKT and WKB, so it works on every database
+--- and parses the hex EWKB that PostGIS returns. Use the static constructors or fromWkt, fromEwkt and fromHex to create one.
+export class Geometry
+
+  --- The kind of the geometry.
+  geometryType: string = GeometryType.Point
+
+  --- The coordinates: Point is { x, y }, LineString is an array of coordinates, Polygon and MultiLineString are nested deeper.
+  --- GeometryCollection holds Geometry objects.
+  coordinates: any = {}
+
+  --- The spatial reference identifier, 4326 by default.
+  srid: number = 4326
+
+  --- Whether coordinates carry a Z value.
+  hasZ: boolean = false
+
+  --- Whether coordinates carry an M value.
+  hasM: boolean = false
+
+  constructor(geometryType: string, coordinates: any, srid: number = 4326, hasZ: boolean = false, hasM: boolean = false)
+    self.geometryType = geometryType
+    self.coordinates = coordinates
+    self.srid = srid
+    self.hasZ = hasZ
+    self.hasM = hasM
+    if not hasZ and not hasM and geometryType ~= GeometryType.GeometryCollection then
+      local dimension = coordinateDimension(coordinates)
+      if dimension == 3 then
+        self.hasZ = true
+      elseif dimension >= 4 then
+        self.hasZ = true
+        self.hasM = true
+      end
+    end
+  end
+
+  --- Creates a Point with an optional SRID.
+  static function point(x: number, y: number, srid: number = 4326): Geometry
+    return new Geometry(GeometryType.Point, { x, y }, srid)
+  end
+
+  --- Creates a Point with a Z value and an optional SRID.
+  static function pointZ(x: number, y: number, z: number, srid: number = 4326): Geometry
+    return new Geometry(GeometryType.Point, { x, y, z }, srid, true, false)
+  end
+
+  --- Creates a Point from a nanos world Vector. The Z value is kept only when includeZ is set.
+  static function fromVector(vector: Vector, srid: number = 4326, includeZ: boolean = false): Geometry
+    if includeZ then
+      return new Geometry(GeometryType.Point, { vector.X, vector.Y, vector.Z }, srid, true, false)
+    end
+
+    return new Geometry(GeometryType.Point, { vector.X, vector.Y }, srid, false, false)
+  end
+
+  --- Creates a Point from a nanos world Vector including its Z value.
+  static function fromVector3D(vector: Vector, srid: number = 4326): Geometry
+    return Geometry.fromVector(vector, srid, true)
+  end
+
+  --- Creates a LineString from an array of coordinates like { { 0, 0 }, { 1, 1 } }.
+  static function lineString(points: number[][], srid: number = 4326): Geometry
+    return new Geometry(GeometryType.LineString, points, srid)
+  end
+
+  --- Creates a Polygon from rings. The first ring is the exterior ring, further rings are holes.
+  static function polygon(rings: number[][][], srid: number = 4326): Geometry
+    return new Geometry(GeometryType.Polygon, rings, srid)
+  end
+
+  --- Creates a MultiPoint from an array of coordinates.
+  static function multiPoint(points: number[][], srid: number = 4326): Geometry
+    return new Geometry(GeometryType.MultiPoint, points, srid)
+  end
+
+  --- Creates a MultiLineString from an array of lines.
+  static function multiLineString(lines: number[][][], srid: number = 4326): Geometry
+    return new Geometry(GeometryType.MultiLineString, lines, srid)
+  end
+
+  --- Creates a MultiPolygon from an array of polygons.
+  static function multiPolygon(polygons: number[][][][], srid: number = 4326): Geometry
+    return new Geometry(GeometryType.MultiPolygon, polygons, srid)
+  end
+
+  --- Creates a GeometryCollection from other geometries.
+  static function geometryCollection(geometries: Geometry[], srid: number = 4326): Geometry
+    return new Geometry(GeometryType.GeometryCollection, geometries, srid)
+  end
+
+  --- Parses WKT or EWKT like "POINT(1 2)" or "SRID=4326;POINT(1 2)". Returns nil if the text is invalid.
+  static function fromWkt(text: string, srid: number = 4326): Geometry?
+    local descriptor = parseWkt(text, srid)
+    if descriptor == nil then
+      return nil
+    end
+
+    return Geometry.fromDescriptor(descriptor)
+  end
+
+  --- Parses EWKT. Same as fromWkt, since the SRID prefix is optional.
+  static function fromEwkt(text: string): Geometry?
+    return Geometry.fromWkt(text, 4326)
+  end
+
+  --- Parses WKT or EWKT. Alias of fromWkt.
+  static function parse(text: string): Geometry?
+    return Geometry.fromWkt(text, 4326)
+  end
+
+  --- Parses a binary WKB or EWKB string.
+  static function fromWkb(data: string): Geometry?
+    local descriptor = parseWkb(data)
+    if descriptor == nil then
+      return nil
+    end
+
+    return Geometry.fromDescriptor(descriptor)
+  end
+
+  --- Parses a hex encoded WKB or EWKB string, as PostGIS returns geometry values.
+  static function fromHex(hex: string): Geometry?
+    local value = trim(hex)
+    if string.sub(value, 1, 2) == "\\x" or string.sub(value, 1, 2) == "0x" then
+      value = string.sub(value, 3)
+    end
+
+    local data = decodeHex(value)
+    if data == nil then
+      return nil
+    end
+
+    return Geometry.fromWkb(data)
+  end
+
+  --- Parses a value read from the database: hex or binary EWKB, WKT or EWKT.
+  static function fromDatabase(raw: string, srid: number = 4326): Geometry?
+    local value = trim(raw)
+    if value == "" then
+      return nil
+    end
+
+    if string.sub(value, 1, 2) == "\\x" or string.sub(value, 1, 2) == "0x" then
+      local decoded = Geometry.fromHex(value)
+      if decoded ~= nil then
+        return decoded
+      end
+    end
+
+    if string.match(value, "^%x+$") ~= nil and #value >= 2 and #value % 2 == 0 then
+      local decoded = Geometry.fromHex(value)
+      if decoded ~= nil then
+        return decoded
+      end
+    end
+
+    return Geometry.fromWkt(value, srid)
+  end
+
+  static function fromDescriptor(descriptor: any): Geometry
+    if descriptor.kind == GeometryType.GeometryCollection then
+      local items: Geometry[] = {}
+      for _, child in ipairs(descriptor.coordinates) do
+        if child is Geometry then
+          table.insert(items, child as Geometry)
+        else
+          table.insert(items, Geometry.fromDescriptor(child))
+        end
+      end
+
+      return new Geometry(descriptor.kind, items, descriptor.srid, descriptor.hasZ, descriptor.hasM)
+    end
+
+    return new Geometry(descriptor.kind, descriptor.coordinates, descriptor.srid, descriptor.hasZ, descriptor.hasM)
+  end
+
+  --- Returns the WKT representation of the geometry.
+  function toWkt(): string
+    local kind = self.geometryType
+    local coordinates = self.coordinates
+    local suffix = ""
+    if self.hasZ and self.hasM then
+      suffix = " ZM"
+    elseif self.hasZ then
+      suffix = " Z"
+    elseif self.hasM then
+      suffix = " M"
+    end
+
+    if kind == GeometryType.Point then
+      if type(coordinates) ~= "table" or #coordinates == 0 then
+        return "POINT" .. suffix .. " EMPTY"
+      end
+
+      return "POINT" .. suffix .. "(" .. encodeCoordinate(coordinates) .. ")"
+    elseif kind == GeometryType.LineString then
+      if #coordinates == 0 then
+        return "LINESTRING" .. suffix .. " EMPTY"
+      end
+
+      return "LINESTRING" .. suffix .. "(" .. encodeCoordinateList(coordinates) .. ")"
+    elseif kind == GeometryType.Polygon then
+      if #coordinates == 0 then
+        return "POLYGON" .. suffix .. " EMPTY"
+      end
+
+      return "POLYGON" .. suffix .. encodePolygon(coordinates)
+    elseif kind == GeometryType.MultiPoint then
+      if #coordinates == 0 then
+        return "MULTIPOINT" .. suffix .. " EMPTY"
+      end
+
+      local parts: string[] = {}
+      for _, coordinate in ipairs(coordinates) do
+        table.insert(parts, "(" .. encodeCoordinate(coordinate) .. ")")
+      end
+
+      return "MULTIPOINT" .. suffix .. "(" .. table.concat(parts, ", ") .. ")"
+    elseif kind == GeometryType.MultiLineString then
+      if #coordinates == 0 then
+        return "MULTILINESTRING" .. suffix .. " EMPTY"
+      end
+
+      local parts: string[] = {}
+      for _, line in ipairs(coordinates) do
+        table.insert(parts, "(" .. encodeCoordinateList(line) .. ")")
+      end
+
+      return "MULTILINESTRING" .. suffix .. "(" .. table.concat(parts, ", ") .. ")"
+    elseif kind == GeometryType.MultiPolygon then
+      if #coordinates == 0 then
+        return "MULTIPOLYGON" .. suffix .. " EMPTY"
+      end
+
+      local parts: string[] = {}
+      for _, polygon in ipairs(coordinates) do
+        table.insert(parts, encodePolygon(polygon))
+      end
+
+      return "MULTIPOLYGON" .. suffix .. "(" .. table.concat(parts, ", ") .. ")"
+    elseif kind == GeometryType.GeometryCollection then
+      if #coordinates == 0 then
+        return "GEOMETRYCOLLECTION" .. suffix .. " EMPTY"
+      end
+
+      local parts: string[] = {}
+      for _, child in ipairs(coordinates) do
+        table.insert(parts, child:toWkt())
+      end
+
+      return "GEOMETRYCOLLECTION" .. suffix .. "(" .. table.concat(parts, ", ") .. ")"
+    end
+
+    return "GEOMETRY EMPTY"
+  end
+
+  --- Returns the EWKT representation including the SRID prefix, as used by PostGIS and stored on other databases.
+  function toEwkt(): string
+    if self.srid > 0 then
+      return "SRID=" .. self.srid .. ";" .. self:toWkt()
+    end
+
+    return self:toWkt()
+  end
+
+  --- Returns the type name, for example "Point".
+  function getType(): string
+    return self.geometryType
+  end
+
+  --- Returns the type name, for example "Point". Alias of getType.
+  function getGeometryType(): string
+    return self.geometryType
+  end
+
+  --- Returns the SRID.
+  function getSrid(): number
+    return self.srid
+  end
+
+  --- Converts a Point geometry into a nanos world Vector. Returns nil for other geometry types.
+  function toVector(): Vector?
+    if self.geometryType ~= GeometryType.Point then
+      return nil
+    end
+
+    local coordinates = self.coordinates
+    if type(coordinates) ~= "table" or #coordinates < 2 then
+      return nil
+    end
+
+    return new Vector(coordinates[1], coordinates[2], coordinates[3] ?? 0)
+  end
+
+  --- Returns whether the geometry is empty.
+  function isEmpty(): boolean
+    if self.geometryType == GeometryType.GeometryCollection then
+      return #self.coordinates == 0
+    end
+
+    return type(self.coordinates) ~= "table" or #self.coordinates == 0
+  end
+
+  --- Returns a copy of this geometry with another SRID.
+  function withSrid(srid: number): Geometry
+    local copy = Geometry.fromDescriptor({
+      kind = self.geometryType,
+      coordinates = self.coordinates,
+      srid = srid,
+      hasZ = self.hasZ,
+      hasM = self.hasM
+    })
+    return copy
+  end
+
+  --- Returns whether both geometries have the same type, SRID, dimensions and coordinates.
+  function equals(other: Geometry): boolean
+    return other ~= nil and self:toEwkt() == other:toEwkt()
+  end
+
+  --- Returns the EWKT representation of the geometry.
+  function toString(): string
+    return self:toEwkt()
+  end
+
+  function __tostring(): string
+    return self:toEwkt()
+  end
+
+  operator ==(other: Geometry): boolean
+    return self:equals(other)
+  end
+end
+
+--- A Point geometry, a convenience class for new Point(x, y, srid).
+export class Point extends Geometry
+  constructor(x: number, y: number, srid: number = 4326)
+    super(GeometryType.Point, { x, y }, srid, false, false)
+  end
+end
+
+--- A LineString geometry.
+export class LineString extends Geometry
+  constructor(points: number[][], srid: number = 4326)
+    super(GeometryType.LineString, points, srid, false, false)
+  end
+end
+
+--- A Polygon geometry.
+export class Polygon extends Geometry
+  constructor(rings: number[][][], srid: number = 4326)
+    super(GeometryType.Polygon, rings, srid, false, false)
+  end
+end
+
+--- A MultiPoint geometry.
+export class MultiPoint extends Geometry
+  constructor(points: number[][], srid: number = 4326)
+    super(GeometryType.MultiPoint, points, srid, false, false)
+  end
+end
+
+--- A MultiLineString geometry.
+export class MultiLineString extends Geometry
+  constructor(lines: number[][][], srid: number = 4326)
+    super(GeometryType.MultiLineString, lines, srid, false, false)
+  end
+end
+
+--- A MultiPolygon geometry.
+export class MultiPolygon extends Geometry
+  constructor(polygons: number[][][][], srid: number = 4326)
+    super(GeometryType.MultiPolygon, polygons, srid, false, false)
+  end
+end
+
+--- A GeometryCollection geometry.
+export class GeometryCollection extends Geometry
+  constructor(geometries: Geometry[], srid: number = 4326)
+    super(GeometryType.GeometryCollection, geometries, srid, false, false)
+  end
+end

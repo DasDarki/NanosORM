@@ -188,6 +188,17 @@ export class SchemaTool
   function getCreateSchemaSql(): string[]
     local statements: string[] = {}
     local entities = self:getEntities()
+    local platform = self._connection:getPlatform()
+    local extensionSql = platform:getSpatialExtensionSql()
+    if extensionSql ~= nil then
+      for _, metadata in ipairs(entities) do
+        if #metadata:getSpatialColumns() > 0 then
+          table.insert(statements, extensionSql)
+          break
+        end
+      end
+    end
+
     for _, metadata in ipairs(entities) do
       table.insert(statements, self:getCreateTableSql(metadata))
       for _, statement in ipairs(self:getIndexSql(metadata)) do
@@ -276,7 +287,7 @@ export class SchemaTool
 
   local function declaredIndexSql(metadata: EntityMetadata, index: IndexMetadata): string
     local platform = self._connection:getPlatform()
-    return platform:getCreateIndexSql(index:getName(metadata), self._connection:quote(metadata.tableName), self:quoteAll(index:getColumnNames(metadata)), index.unique)
+    return platform:getCreateIndexSql(index:getName(metadata), self._connection:quote(metadata.tableName), self:quoteAll(index:getColumnNames(metadata)), index.unique, index.method)
   end
 
   local function references(target: EntityMetadata, onDelete: string?): string

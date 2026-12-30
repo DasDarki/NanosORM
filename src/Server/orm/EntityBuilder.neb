@@ -419,9 +419,44 @@ export class EntityBuilder
     return self
   end
 
+  --- Sets the spatial reference identifier of the last spatial column, 4326 by default.
+  function srid(value: number): EntityBuilder
+    self:requireColumn("srid").srid = value
+    return self
+  end
+
+  --- Sets the geometry type of the last spatial column, for example "Point" or "Polygon".
+  function geometryType(value: string): EntityBuilder
+    self:requireColumn("geometryType").geometryType = value
+    return self
+  end
+
+  --- Makes the last spatial column a PostGIS geography instead of a geometry.
+  function geography(flag: boolean = true): EntityBuilder
+    self:requireColumn("geography").geography = flag
+    return self
+  end
+
+  --- Sets the geometry type, SRID and whether the last spatial column is a geography.
+  function spatial(geometryType: string, srid: number? = nil, geography: boolean = false): EntityBuilder
+    local current = self:requireColumn("spatial")
+    current.geometryType = geometryType
+    if srid ~= nil then
+      current.srid = srid
+    end
+
+    current.geography = geography
+    return self
+  end
+
   --- Adds an index over the given fields, for example index({ "guild", "rank" }). Relations are indexed by their foreign key column.
-  function index(fields: string[], name: string? = nil): EntityBuilder
-    return self:addIndex(fields, false, name)
+  function index(fields: string[], name: string? = nil, method: string? = nil): EntityBuilder
+    return self:addIndex(fields, false, name, method)
+  end
+
+  --- Adds a spatial index over the given fields, using GiST on PostgreSQL and MySQL. Relations are indexed by their foreign key column.
+  function spatialIndex(fields: string[], name: string? = nil): EntityBuilder
+    return self:addIndex(fields, false, name, "GIST")
   end
 
   --- Adds a unique constraint over the given fields, for example uniqueConstraint({ "guild", "name" }).
@@ -429,7 +464,7 @@ export class EntityBuilder
     return self:addIndex(fields, true, name)
   end
 
-  local function addIndex(fields: string[], unique: boolean, name: string?): EntityBuilder
+  local function addIndex(fields: string[], unique: boolean, name: string?, method: string? = nil): EntityBuilder
     self:requireEntity("indexes")
     if type(fields) ~= "table" or #fields == 0 then
       error("An index needs at least one field", 3)
@@ -440,7 +475,7 @@ export class EntityBuilder
       table.insert(copy, tostring(fieldName))
     end
 
-    table.insert(self._indexes, new IndexMetadata(copy, unique, name))
+    table.insert(self._indexes, new IndexMetadata(copy, unique, name, method))
     return self
   end
 

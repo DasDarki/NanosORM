@@ -7,6 +7,7 @@ import { DecimalColumn, MoneyColumn } from "../types/columns/MoneyColumns"
 import { UuidColumn, SteamIdColumn } from "../types/columns/IdentifierColumns"
 import { JsonColumn, EnumColumn } from "../types/columns/StructuredColumns"
 import { VectorColumn, RotatorColumn, ColorColumn } from "../types/columns/NanosColumns"
+import { GeometryColumn, GeographyColumn } from "../types/columns/SpatialColumns"
 import { Currency } from "../types/Money"
 import { DateTime } from "../types/DateTime"
 import { Duration } from "../types/Duration"
@@ -15,6 +16,7 @@ import { Money } from "../types/Money"
 import { Uuid } from "../types/Uuid"
 import { SteamId } from "../types/SteamId"
 import { Json } from "../types/Json"
+import { Geometry, Point, LineString, Polygon, MultiPoint, MultiLineString, MultiPolygon, GeometryCollection } from "../types/Geometry"
 
 --- Maps type names and classes to column types. Custom types can be registered by name and optionally by their class table.
 export class TypeRegistry
@@ -172,3 +174,28 @@ end)
 TypeRegistry.register("Color", function(column: ColumnMetadata): ColumnType<any>
   return new ColorColumn()
 end)
+
+local function registerSpatial(name: string, geometryType: string?, typeClass: any): void
+  TypeRegistry.register(name, function(column: ColumnMetadata): ColumnType<any>
+    local resolvedType = column.geometryType ?? geometryType
+    local srid = column.srid ?? 4326
+    return new GeometryColumn(resolvedType, srid, column.geography)
+  end, typeClass)
+end
+
+registerSpatial("Geometry", nil, Geometry)
+registerSpatial("geometry", nil, Geometry)
+registerSpatial("GeometryCollection", "GeometryCollection", GeometryCollection)
+registerSpatial("Point", "Point", Point)
+registerSpatial("LineString", "LineString", LineString)
+registerSpatial("Polygon", "Polygon", Polygon)
+registerSpatial("MultiPoint", "MultiPoint", MultiPoint)
+registerSpatial("MultiLineString", "MultiLineString", MultiLineString)
+registerSpatial("MultiPolygon", "MultiPolygon", MultiPolygon)
+
+TypeRegistry.register("Geography", function(column: ColumnMetadata): ColumnType<any>
+  return new GeographyColumn(column.geometryType, column.srid ?? 4326)
+end, Geometry)
+TypeRegistry.register("geography", function(column: ColumnMetadata): ColumnType<any>
+  return new GeographyColumn(column.geometryType, column.srid ?? 4326)
+end, Geometry)

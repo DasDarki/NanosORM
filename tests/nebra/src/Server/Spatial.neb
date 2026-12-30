@@ -1,0 +1,28 @@
+import { Geometry } from "nanos-orm"
+
+@Entity
+export class Place
+  @Id
+  @Column(type = "integer")
+  id: number? = nil
+
+  @Column(type = "Point", srid = 4326)
+  @SpatialIndex
+  location: Geometry? = nil
+
+  @Column(type = "Geometry", srid = 4326, geometryType = "Polygon")
+  area: Geometry? = nil
+end
+
+export function run(em: any, check: (string, any, any) -> void): void
+  em:createSchema(function(_: boolean, _: string?): void end)
+  local place = new Place()
+  place.location = Geometry.point(1, 2, 4326)
+  place.area = Geometry.polygon({ { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 0 } } }, 4326)
+  em:persist(place)
+  em:flush(function(_: boolean, _: string?): void end)
+  em:getRepository(Place):findOneBy({ id = 1 }, function(found: any, _: string?): void
+    check("nebra spatial geometry", found ~= nil and found.location ~= nil and found.location:getType(), "Point")
+    check("nebra spatial polygon", found ~= nil and found.area ~= nil and found.area:getType(), "Polygon")
+  end)
+end
