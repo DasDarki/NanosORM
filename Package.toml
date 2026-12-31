@@ -4,7 +4,7 @@
 [meta]
     title =                 "nanos-orm"
     author =                "DasDarki"
-    version =               "0.2.0"
+    version =               "0.3.0"
 
 [script]
     force_no_map_package =  false
