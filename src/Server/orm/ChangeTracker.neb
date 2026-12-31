@@ -339,6 +339,89 @@ export class ChangeTracker
     end
   end
 
+  --- Captures the values of a tracked entity that are about to be written. The entity can change while the database works, so the
+  --- statements are built from the captured values and markWritten compares the entity with them afterwards.
+  --- Values with internal changes are copied if they have a copy method, embedded objects always.
+  static function capture(entity: any): any
+    local write: any = { values = {}, originals = {}, changes = ChangeTracker.getChanges(entity), copies = {}, embeddeds = {} }
+    local state = stateOf(entity)
+    if state == nil then
+      return write
+    end
+
+    for key, value in pairs(state.values) do
+      write.originals[key] = value
+      write.values[key] = ChangeTracker.captureValue(value, write)
+    end
+
+    for _, embedded in ipairs((state.metadata as EntityMetadata).embeddeds) do
+      local object = state.values[embedded.fieldName]
+      if object ~= nil then
+        local copy = embedded:createInstance()
+        local snapshot: { [string]: any } = {}
+        for _, column in ipairs(embedded.columns) do
+          local value = embedded:readValue(object, column)
+          snapshot[column.property as string] = value
+          rawset(copy, column.property, ChangeTracker.captureValue(value, write))
+        end
+
+        write.values[embedded.fieldName] = copy
+        write.embeddeds[embedded.fieldName] = snapshot
+      end
+    end
+
+    for key, change in pairs(write.changes) do
+      change.new = write.values[key]
+    end
+
+    return write
+  end
+
+  --- Makes the captured values the clean state after they were written. Changes made since then stay dirty.
+  static function markWritten(entity: any, write: any): void
+    local state = stateOf(entity)
+    if state == nil then
+      return
+    end
+
+    local keys: { [any]: boolean } = {}
+    for key, _ in pairs(state.dirty) do
+      keys[key] = true
+    end
+
+    for key, _ in pairs(write.changes) do
+      keys[key] = true
+    end
+
+    for key, _ in pairs(keys) do
+      if state.values[key] ~= write.originals[key] then
+        state.dirty[key] = true
+        state.original[key] = write.originals[key]
+      else
+        state.dirty[key] = nil
+        state.original[key] = nil
+      end
+    end
+
+    for value, copy in pairs(write.copies) do
+      value:markClean(copy)
+    end
+
+    for _, embedded in ipairs((state.metadata as EntityMetadata).embeddeds) do
+      state.snapshots[embedded.fieldName] = write.embeddeds[embedded.fieldName]
+    end
+  end
+
+  local static function captureValue(value: any, write: any): any
+    if not ChangeTracker.hasInternalChange(value) or type(value.markClean) ~= "function" then
+      return value
+    end
+
+    local copy = type(value.copy) == "function" and value:copy() or value
+    write.copies[value] = copy
+    return copy
+  end
+
   local static function takeSnapshot(state: any, embedded: EmbeddedMetadata): void
     local object = state.values[embedded.fieldName]
     if object == nil then

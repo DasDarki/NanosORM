@@ -1,5 +1,6 @@
 import { EntityMetadata, MetadataRegistry, GenerationStrategy, RelationMetadata, RelationKind } from "./Metadata"
 import { Connection } from "../dbal/Connection"
+import { TaskQueue } from "../dbal/TaskQueue"
 import { ChangeTracker } from "./ChangeTracker"
 import { EntityPersister } from "./EntityPersister"
 import { EntityLoader } from "./EntityLoader"
@@ -102,12 +103,14 @@ export class Repository
       error("count needs a callback, or await it", 2)
     end
 
+    local report = callback
+
     local sql, params = self._persister:buildCount(criteria, options)
     self._entityManager:getConnection():select(sql, params, function(rows: any[]?, err: string?): void
       if rows == nil then
-        callback(nil, err)
+        report(nil, err)
       else
-        callback(tonumber(rows[1] ~= nil and rows[1].count or 0) ?? 0, nil)
+        report(tonumber(rows[1] ~= nil and rows[1].count or 0) ?? 0, nil)
       end
     end)
   end
@@ -181,13 +184,16 @@ export class EntityManager
   local _deletes: any[] = {}
   local _deleteSet: { [any]: boolean } = {}
   local _removing: { [any]: boolean } = {}
+  local _writing: { [any]: boolean } = {}
+  local _removedWhileWriting: { [any]: boolean } = {}
+  local _queue: TaskQueue
   local _flushing: boolean = false
   local _transactions: Transaction[] = {}
+  local _transactionStarting: boolean = false
   local _rollbackOnly: boolean = false
   local _transactionEnding: boolean = false
   local _transactionTimer: number? = nil
   local _transactionGeneration: number = 0
-  local _waitingBegins: (() -> void)[] = {}
   local _writtenInTransaction: { [any]: boolean } = {}
   local _packageName: string? = nil
   local _schemaPackages: { [string]: boolean } = {}
@@ -211,6 +217,10 @@ export class EntityManager
       return self:managesSchemaOf(metadata)
     end)
 
+    self._queue = new TaskQueue(function(tasks: any[]): number?
+      return self:selectTask(tasks)
+    end)
+
     self._loader = new EntityLoader(connection)
     self._loader:setLoadListener(function(entity: any): void
       self:dispatch("postLoad", entity, nil)
@@ -220,6 +230,33 @@ export class EntityManager
   --- Opens a connection with the nanos world Database class and creates an EntityManager for it.
   static function create(engine: DatabaseEngine, connectionString: string, poolSize: number = 1, options: any = nil): EntityManager
     return new EntityManager(Connection.create(engine, connectionString, poolSize), options)
+  end
+
+  --- Creates an EntityManager for one unit of work, like handling a request of a player. It uses the same database connection, but has
+  --- its own entities, flushes and transactions, so nothing of other callers mixes with them. Listeners registered with on are shared.
+  ---
+  ---     local ok, err = await em:fork():transactional(async function(em)
+  ---       local player = await em:find(PlayerModel, playerId)
+  ---       player.gold = player.gold - 10
+  ---     end)
+  ---
+  --- While a transaction of one EntityManager runs, the statements of all others on the connection wait. So use only the fork inside of
+  --- its transaction: awaiting a query of the original EntityManager there waits until the transaction times out.
+  --- An error raised after a query inside of the transaction rolls it back at once.
+  --- Entities belong to the EntityManager that loaded them, load them again in the fork instead of passing them on.
+  function fork(): EntityManager
+    local result = new EntityManager(self._connection:createSession())
+    result._packageName = self._packageName
+    result._schemaPackages = self._schemaPackages
+    result._allPackages = self._allPackages
+    result._listeners = self._listeners
+    result._connection:setErrorListener(function(failure: string): void
+      if #result._transactions > 0 and not result._transactionEnding then
+        result:cancelTransaction(failure)
+      end
+    end)
+
+    return result
   end
 
   --- Returns the nanos world package this EntityManager was created in, nil outside of nanos world.
@@ -335,6 +372,10 @@ export class EntityManager
   --- Schedules a new entity for insertion. Generated Uuid ids are assigned immediately, auto increment ids during the flush.
   --- Persisting an entity scheduled for removal cancels the removal. Relations with cascade persist pass the call on.
   function persist(entity: any): void
+    if self._writing[entity] then
+      self._removedWhileWriting[entity] = nil
+    end
+
     if self._deleteSet[entity] then
       self:unschedule(self._deletes, self._deleteSet, entity)
       return
@@ -375,6 +416,11 @@ export class EntityManager
     end
 
     if self._insertSet[entity] then
+      if self._writing[entity] then
+        self._removedWhileWriting[entity] = true
+        return
+      end
+
       self:unschedule(self._inserts, self._insertSet, entity)
       ChangeTracker.detach(entity)
       return
@@ -510,6 +556,8 @@ export class EntityManager
       error("nativeQuery needs a callback, or await it", 2)
     end
 
+    local report = callback
+
     local metadata: EntityMetadata? = nil
     if options ~= nil and options.entity ~= nil then
       metadata = MetadataRegistry.get(options.entity)
@@ -528,18 +576,19 @@ export class EntityManager
       return
     end
 
+    local entityMetadata = metadata
     self._connection:select(expanded, queryParams, function(rows: any[]?, err: string?): void
-      if rows == nil or metadata == nil then
-        callback(rows, err)
+      if rows == nil or entityMetadata == nil then
+        report(rows, err)
         return
       end
 
       local entities: any[] = {}
       local hydrated, failure = pcall(function(): void
         for _, row in ipairs(rows) do
-          local entity = self._loader:hydrate(metadata, row, nil)
+          local entity = self._loader:hydrate(entityMetadata, row, nil)
           if entity == nil then
-            error("A row of the native query has no '" .. metadata:getIdColumn().columnName .. "' column", 0)
+            error("A row of the native query has no '" .. entityMetadata:getIdColumn().columnName .. "' column", 0)
           end
 
           table.insert(entities, entity)
@@ -547,21 +596,21 @@ export class EntityManager
       end)
 
       if not hydrated then
-        callback(nil, tostring(failure))
+        report(nil, tostring(failure))
         return
       end
 
       local with = options.with
       if with == nil or #entities == 0 then
-        callback(entities, nil)
+        report(entities, nil)
         return
       end
 
       self:load(entities, with, function(loaded: boolean, loadErr: string?): void
         if loaded then
-          callback(entities, nil)
+          report(entities, nil)
         else
-          callback(nil, loadErr)
+          report(nil, loadErr)
         end
       end)
     end)
@@ -743,6 +792,8 @@ export class EntityManager
   --- Transactions can be nested. Only the outermost commit commits, a nested rollback marks the outer transaction for rollback.
   --- A rollback of the outermost transaction detaches the entities written by flushes inside it and the entities their foreign keys
   --- point to, because they no longer match the database. All other entities stay managed.
+  --- A transaction started while another one of this EntityManager is active is nested into it, also if it comes from another caller.
+  --- Code that runs for several players at once should therefore start its transactions on a fork.
   --- If the outermost transaction is not ended within the timeout of the options, 30 seconds by default and 0 to disable it, it is
   --- rolled back. The options can be left out.
   function beginTransaction(options: any = nil, callback: ((Transaction?, string?) -> void)? = nil): void
@@ -755,48 +806,56 @@ export class EntityManager
       error("beginTransaction needs a callback, or await it", 2)
     end
 
+    local report = callback
+
     if not self._connection:supportsTransactions() then
       callback(nil, "Transactions need a connection with a pool size of 1")
       return
     end
 
-    if self._transactionEnding then
-      table.insert(self._waitingBegins, function(): void
-        self:beginTransaction(options, callback)
+    if #self._transactions > 0 and not self._transactionEnding then
+      local nested = new Transaction(self, #self._transactions + 1)
+      table.insert(self._transactions, nested)
+      callback(nested, nil)
+      return
+    end
+
+    self._queue:add({
+      isOutside = true,
+      run = function(): void
+        self:startTransaction(tonumber(options ~= nil and options.timeout or nil) ?? 30, report)
+      end
+    })
+  end
+
+  local function startTransaction(timeout: number, callback: (Transaction?, string?) -> void): void
+    self._transactionStarting = true
+    self._connection:lock(function(): void
+      self._connection:executeControl(self._connection:getPlatform():getBeginTransactionSql(), function(_: number?, beginErr: string?): void
+        self._transactionStarting = false
+        if beginErr ~= nil then
+          self._connection:unlock()
+          self._queue:drain()
+          callback(nil, beginErr)
+          return
+        end
+
+        local transaction = new Transaction(self, 1)
+        self._transactions = { transaction }
+        self._rollbackOnly = false
+        self._transactionGeneration = self._transactionGeneration + 1
+        local generation = self._transactionGeneration
+        if timeout > 0 then
+          self._transactionTimer = Timer.SetTimeout(function(): void
+            self._transactionTimer = nil
+            if self._transactionGeneration == generation and #self._transactions > 0 and not self._transactionEnding then
+              self:cancelTransaction("The transaction timed out after " .. timeout .. " seconds")
+            end
+          end, math.floor(timeout * 1000))
+        end
+
+        callback(transaction, nil)
       end)
-
-      return
-    end
-
-    local transaction = new Transaction(self, #self._transactions + 1)
-    table.insert(self._transactions, transaction)
-    if #self._transactions > 1 then
-      callback(transaction, nil)
-      return
-    end
-
-    self._rollbackOnly = false
-    self._transactionGeneration = self._transactionGeneration + 1
-    local generation = self._transactionGeneration
-    local timeout = tonumber(options ~= nil and options.timeout or nil) ?? 30
-    self._connection:execute(self._connection:getPlatform():getBeginTransactionSql(), self._connection:createParams(), function(_: number?, beginErr: string?): void
-      if beginErr ~= nil then
-        self._transactions = {}
-        transaction:finish(beginErr)
-        callback(nil, beginErr)
-        return
-      end
-
-      if timeout > 0 then
-        self._transactionTimer = Timer.SetTimeout(function(): void
-          self._transactionTimer = nil
-          if self._transactionGeneration == generation and #self._transactions > 0 and not self._transactionEnding then
-            self:timeoutTransaction("The transaction timed out after " .. timeout .. " seconds")
-          end
-        end, math.floor(timeout * 1000))
-      end
-
-      callback(transaction, nil)
     end)
   end
 
@@ -857,6 +916,11 @@ export class EntityManager
 
     if #self._transactions > 1 then
       self:flush(function(flushed: boolean, flushErr: string?): void
+        if not transaction:isActive() then
+          callback(false, transaction:getEndReason())
+          return
+        end
+
         if not flushed then
           self:abortTransaction(flushErr ?? "The flush failed", callback)
           return
@@ -876,23 +940,26 @@ export class EntityManager
     end
 
     self._transactionEnding = true
-    self:flush(function(flushed: boolean, flushErr: string?): void
-      if not flushed then
-        self:abortTransaction(flushErr ?? "The flush failed", callback)
-        return
-      end
-
-      self._connection:execute(self._connection:getPlatform():getCommitSql(), self._connection:createParams(), function(_: number?, commitErr: string?): void
-        if commitErr ~= nil then
-          self:abortTransaction(commitErr, callback)
+    self:addEndingTask(function(): void
+      self:startFlush(function(flushed: boolean, flushErr: string?): void
+        if not flushed then
+          self:abortTransaction(flushErr ?? "The flush failed", callback)
           return
         end
 
-        self:endTransaction(nil)
-        self._writtenInTransaction = {}
-        self:releaseWaitingBegins()
-        self:firePendingEvents()
-        callback(true, nil)
+        self._connection:executeControl(self._connection:getPlatform():getCommitSql(), function(_: number?, commitErr: string?): void
+          if commitErr ~= nil then
+            self:abortTransaction(commitErr, callback)
+            return
+          end
+
+          self:finishTransactions(nil)
+          self._writtenInTransaction = {}
+          self:closeTransaction()
+          self:firePendingEvents()
+          self._queue:drain()
+          callback(true, nil)
+        end)
       end)
     end)
   end
@@ -916,21 +983,24 @@ export class EntityManager
   end
 
   local function abortTransaction(reason: string?, callback: (boolean, string?) -> void): void
-    self:endTransaction(reason ?? "The transaction was rolled back")
     self._transactionEnding = true
-    self._pendingEvents = {}
-    self:detachWrittenEntities()
-    self._connection:execute(self._connection:getPlatform():getRollbackSql(), self._connection:createParams(), function(_: number?, rollbackErr: string?): void
-      self:releaseWaitingBegins()
-      if reason ~= nil then
-        callback(false, rollbackErr ~= nil and (reason .. ", rollback failed: " .. rollbackErr) or reason)
-      else
-        callback(rollbackErr == nil, rollbackErr)
-      end
+    self:finishTransactions(reason ?? "The transaction was rolled back")
+    self:addEndingTask(function(): void
+      self._pendingEvents = {}
+      self:detachWrittenEntities()
+      self._connection:executeControl(self._connection:getPlatform():getRollbackSql(), function(_: number?, rollbackErr: string?): void
+        self:closeTransaction()
+        self._queue:drain()
+        if reason ~= nil then
+          callback(false, rollbackErr ~= nil and (reason .. ", rollback failed: " .. rollbackErr) or reason)
+        else
+          callback(rollbackErr == nil, rollbackErr)
+        end
+      end)
     end)
   end
 
-  local function timeoutTransaction(reason: string): void
+  local function cancelTransaction(reason: string): void
     local outermost = self._transactions[1]
     local listeners: ((string) -> void)[] = {}
     for _, transaction in ipairs(self._transactions) do
@@ -984,7 +1054,7 @@ export class EntityManager
     end
   end
 
-  local function endTransaction(reason: string?): void
+  local function finishTransactions(reason: string?): void
     local timer = self._transactionTimer
     if timer ~= nil then
       Timer.ClearTimeout(timer)
@@ -994,39 +1064,78 @@ export class EntityManager
     for _, transaction in ipairs(self._transactions) do
       transaction:finish(reason)
     end
-
-    self._transactions = {}
-    self._rollbackOnly = false
   end
 
-  local function releaseWaitingBegins(): void
+  local function closeTransaction(): void
+    self._transactions = {}
+    self._rollbackOnly = false
     self._transactionEnding = false
-    local waiting = self._waitingBegins
-    self._waitingBegins = {}
-    for _, begin in ipairs(waiting) do
-      begin()
+    self._connection:unlock()
+  end
+
+  local function addEndingTask(action: () -> void): void
+    self._queue:add({ isEnding = true, run = action })
+  end
+
+  local function selectTask(tasks: any[]): number?
+    if self._flushing or self._transactionStarting then
+      return nil
     end
+
+    for position, task in ipairs(tasks) do
+      if self._transactionEnding then
+        if task.isEnding then
+          return position
+        end
+      elseif not task.isOutside or #self._transactions == 0 then
+        return position
+      end
+    end
+
+    return nil
   end
 
   --- Writes all scheduled insertions and removals, all changed columns and owning relations of managed entities and all ManyToMany changes.
+  --- If a flush is already running, this one starts after it. The state at the start of the flush is written, changes made while it runs
+  --- stay pending for the next one.
   function flush(callback: ((boolean, string?) -> void)? = nil): void
-    local finished = false
-    local function finish(err: string?): void
-      finished = true
-      self._flushing = false
+    local function report(ok: boolean, err: string?): void
       if callback ~= nil then
-        callback(err == nil, err)
+        callback(ok, err)
       elseif err ~= nil then
         print("[nanos-orm] flush failed: " .. err)
       end
     end
 
-    if self._flushing then
-      if callback ~= nil then
-        callback(false, "A flush is already running")
+    local transaction: Transaction? = nil
+    if not self._transactionEnding then
+      transaction = self._transactions[1]
+    end
+
+    self._queue:add({
+      isOutside = transaction == nil,
+      run = function(): void
+        if transaction ~= nil and not transaction:isActive() then
+          report(false, transaction:getEndReason() ?? "The transaction ended before the flush could start")
+        else
+          self:startFlush(report)
+        end
+      end
+    })
+  end
+
+  local function startFlush(callback: (boolean, string?) -> void): void
+    local finished = false
+    local function finish(err: string?): void
+      if finished then
+        return
       end
 
-      return
+      finished = true
+      self._flushing = false
+      self:releaseWriting()
+      self._queue:drain()
+      callback(err == nil, err)
     end
 
     self._flushing = true
@@ -1043,19 +1152,32 @@ export class EntityManager
     end
   end
 
-  local function expectedVersion(metadata: EntityMetadata, entity: any): number?
+  local function releaseWriting(): void
+    self._writing = {}
+    local removed = self._removedWhileWriting
+    self._removedWhileWriting = {}
+    for entity, _ in pairs(removed) do
+      if self:contains(entity) then
+        local ok, failure = pcall(self.remove, self, entity)
+        if not ok then
+          print("[nanos-orm] removing an entity after its insert failed: " .. tostring(failure))
+        end
+      end
+    end
+  end
+
+  local function expectedVersion(metadata: EntityMetadata, write: any): number?
     local versionColumn = metadata.versionColumn
     if versionColumn == nil then
       return nil
     end
 
-    local changes = ChangeTracker.getChanges(entity)
-    local change = changes[versionColumn.fieldName]
+    local change = write.changes[versionColumn.fieldName]
     if change ~= nil then
       return tonumber(change.old)
     end
 
-    return tonumber(ChangeTracker.getValues(entity)[versionColumn.fieldName])
+    return tonumber(write.values[versionColumn.fieldName])
   end
 
   local function conflictMessage(metadata: EntityMetadata, id: any, action: string): string
@@ -1281,7 +1403,8 @@ export class EntityManager
         local metadata = self:requireMetadata(entity)
         if self:hasWritableChanges(metadata, ChangeTracker.getChanges(entity)) then
           self:dispatch("preUpdate", entity, ChangeTracker.getChanges(entity))
-          table.insert(updates, { entity = entity, changes = ChangeTracker.getChanges(entity), metadata = metadata })
+          local write = ChangeTracker.capture(entity)
+          table.insert(updates, { entity = entity, write = write, changes = write.changes, metadata = metadata })
         end
       end
     end
@@ -1319,7 +1442,7 @@ export class EntityManager
                 end
               end
 
-              table.insert(changes, { entity = entity, relation = relation, collection = collection, metadata = metadata })
+              table.insert(changes, { entity = entity, relation = relation, collection = collection, written = collection:captureChanges(), metadata = metadata })
             end
           end
         end
@@ -1327,6 +1450,25 @@ export class EntityManager
     end
 
     return changes
+  end
+
+  local function collectPendingAdds(): any[]
+    local result: any[] = {}
+    for _, entity in ipairs(self:collectEntities()) do
+      for _, relation in ipairs(self:requireMetadata(entity).relations) do
+        if relation:isToMany() then
+          local collection = ChangeTracker.getValues(entity)[relation.fieldName]
+          if Collection.isCollection(collection) then
+            local items = collection:getPendingAdds()
+            if #items > 0 then
+              table.insert(result, { collection = collection, items = items })
+            end
+          end
+        end
+      end
+    end
+
+    return result
   end
 
   local function removeOrphans(): void
@@ -1407,20 +1549,40 @@ export class EntityManager
       return nil
     end
 
+    local writes: { [any]: any } = {}
+    for _, entity in ipairs(inserts) do
+      writes[entity] = ChangeTracker.capture(entity)
+      self._writing[entity] = true
+    end
+
+    for _, entity in ipairs(deletes) do
+      writes[entity] = ChangeTracker.capture(entity)
+    end
+
+    local pendingAdds = self:collectPendingAdds()
     local platform = self._connection:getPlatform()
     local transactional = self._connection:supportsTransactions() and #self._transactions == 0
+    local connection = self._connection
     if transactional then
-      local _, beginErr = await self._connection:execute(platform:getBeginTransactionSql(), self._connection:createParams())
+      connection = await self._connection:acquire()
+      local _, beginErr = await connection:executeControl(platform:getBeginTransactionSql())
       if beginErr ~= nil then
+        connection:release()
         return beginErr
       end
     end
 
     local generated: any[] = {}
-    local err = await self:writeChanges(inserts, updates, collectionChanges, deletes, generated)
+    local err = await self:writeChanges(connection, inserts, writes, updates, collectionChanges, deletes, generated)
+    if err == nil and transactional then
+      local _, commitErr = await connection:executeControl(platform:getCommitSql())
+      err = commitErr
+    end
+
     if err ~= nil then
       if transactional then
-        await self._connection:execute(platform:getRollbackSql(), self._connection:createParams())
+        await connection:executeControl(platform:getRollbackSql())
+        connection:release()
       end
 
       for _, entity in ipairs(generated) do
@@ -1430,14 +1592,18 @@ export class EntityManager
       return err
     end
 
+    local completed, failure = pcall(function(): void
+      self:completeFlush(inserts, writes, updates, collectionChanges, deletes, pendingAdds)
+    end)
+
     if transactional then
-      local _, commitErr = await self._connection:execute(platform:getCommitSql(), self._connection:createParams())
-      if commitErr ~= nil then
-        return commitErr
-      end
+      connection:release()
     end
 
-    self:completeFlush(inserts, updates, collectionChanges, deletes)
+    if not completed then
+      return "The changes were written, but updating the entities failed: " .. tostring(failure)
+    end
+
     for _, entity in ipairs(inserts) do
       table.insert(self._pendingEvents, { event = "postPersist", entity = entity })
     end
@@ -1467,22 +1633,22 @@ export class EntityManager
     return sql, params, nil
   end
 
-  local async function writeChanges(inserts: any[], updates: any[], collectionChanges: any[], deletes: any[], generated: any[]): string?
-    local platform = self._connection:getPlatform()
+  local async function writeChanges(connection: Connection, inserts: any[], writes: { [any]: any }, updates: any[], collectionChanges: any[], deletes: any[], generated: any[]): string?
+    local platform = connection:getPlatform()
     local index = 1
     while index <= #inserts do
       local entity = inserts[index]
       local metadata = self:requireMetadata(entity)
       local persister = self:getPersister(metadata)
       local idColumn = metadata:getIdColumn()
-      local values = ChangeTracker.getValues(entity)
+      local values = writes[entity].values
       local batch: { [string]: any }[] = {}
       if values[idColumn.fieldName] ~= nil then
         local limit = persister:getBatchSize()
         local next = index
         while next <= #inserts and #batch < limit do
           local candidate = inserts[next]
-          local candidateValues = ChangeTracker.getValues(candidate)
+          local candidateValues = writes[candidate].values
           if self:requireMetadata(candidate) ~= metadata or candidateValues[idColumn.fieldName] == nil then
             break
           end
@@ -1501,7 +1667,7 @@ export class EntityManager
           return buildErr
         end
 
-        local _, batchErr = await self._connection:execute(sql, params)
+        local _, batchErr = await connection:execute(sql, params)
         if batchErr ~= nil then
           return batchErr
         end
@@ -1522,19 +1688,19 @@ export class EntityManager
       if persister:hasIncrementId() and values[idColumn.fieldName] == nil then
         local rawId: any = nil
         if not platform:supportsReturning() then
-          local _, insertErr = await self._connection:execute(sql, params)
+          local _, insertErr = await connection:execute(sql, params)
           if insertErr ~= nil then
             return insertErr
           end
 
-          local rows, idErr = await self._connection:select(platform:getLastInsertIdSql(), self._connection:createParams())
+          local rows, idErr = await connection:select(platform:getLastInsertIdSql(), connection:createParams())
           if rows == nil then
             return idErr
           end
 
           rawId = rows[1] ~= nil and rows[1].id or nil
         else
-          local rows, insertErr = await self._connection:select(sql, params)
+          local rows, insertErr = await connection:select(sql, params)
           if rows == nil then
             return insertErr
           end
@@ -1549,7 +1715,7 @@ export class EntityManager
         ChangeTracker.setClean(entity, idColumn.fieldName, persister:normalizeId(rawId))
         table.insert(generated, entity)
       else
-        local _, insertErr = await self._connection:execute(sql, params)
+        local _, insertErr = await connection:execute(sql, params)
         if insertErr ~= nil then
           return insertErr
         end
@@ -1559,9 +1725,8 @@ export class EntityManager
     for _, update in ipairs(updates) do
       local metadata = update.metadata as EntityMetadata
       local persister = self:getPersister(metadata)
-      local values = ChangeTracker.getValues(update.entity)
-      local id = values[metadata:getIdColumn().fieldName]
-      local expectedVersion = self:expectedVersion(metadata, update.entity)
+      local id = update.write.values[metadata:getIdColumn().fieldName]
+      local expectedVersion = self:expectedVersion(metadata, update.write)
       local sql, params, buildErr = self:protectBuild(function(): any
         return persister:buildUpdate(update.changes, id, expectedVersion)
       end)
@@ -1571,7 +1736,7 @@ export class EntityManager
       end
 
       if sql ~= "" then
-        local affected, updateErr = await self._connection:execute(sql, params)
+        local affected, updateErr = await connection:execute(sql, params)
         if updateErr ~= nil then
           return updateErr
         end
@@ -1593,7 +1758,7 @@ export class EntityManager
       local ownerId = change.entity[metadata:getIdColumn().fieldName]
       local targetIdField = relation:getTarget():getIdColumn().fieldName
       local statements: any[] = {}
-      if change.collection:isCleared() then
+      if change.written.isCleared then
         local sql, params, buildErr = self:protectBuild(function(): any
           return persister:buildJoinTableDelete(relation, ownerId, nil)
         end)
@@ -1605,7 +1770,7 @@ export class EntityManager
         table.insert(statements, { sql = sql, params = params })
       end
 
-      for _, item in ipairs(change.collection:getDeletions()) do
+      for _, item in ipairs(change.written.deletions) do
         local sql, params, buildErr = self:protectBuild(function(): any
           return persister:buildJoinTableDelete(relation, ownerId, item[targetIdField])
         end)
@@ -1617,7 +1782,7 @@ export class EntityManager
         table.insert(statements, { sql = sql, params = params })
       end
 
-      for _, item in ipairs(change.collection:getInsertions()) do
+      for _, item in ipairs(change.written.insertions) do
         local sql, params, buildErr = self:protectBuild(function(): any
           return persister:buildJoinTableInsert(relation, ownerId, item[targetIdField])
         end)
@@ -1630,7 +1795,7 @@ export class EntityManager
       end
 
       for _, statement in ipairs(statements) do
-        local _, statementErr = await self._connection:execute(statement.sql, statement.params)
+        local _, statementErr = await connection:execute(statement.sql, statement.params)
         if statementErr ~= nil then
           return statementErr
         end
@@ -1640,8 +1805,8 @@ export class EntityManager
     for _, entity in ipairs(deletes) do
       local metadata = self:requireMetadata(entity)
       local persister = self:getPersister(metadata)
-      local id = ChangeTracker.getValues(entity)[metadata:getIdColumn().fieldName]
-      local expectedVersion = self:expectedVersion(metadata, entity)
+      local id = writes[entity].values[metadata:getIdColumn().fieldName]
+      local expectedVersion = self:expectedVersion(metadata, writes[entity])
       local sql, params, buildErr = self:protectBuild(function(): any
         return persister:buildDelete(id, expectedVersion)
       end)
@@ -1650,7 +1815,7 @@ export class EntityManager
         return buildErr
       end
 
-      local affected, deleteErr = await self._connection:execute(sql, params)
+      local affected, deleteErr = await connection:execute(sql, params)
       if deleteErr ~= nil then
         return deleteErr
       end
@@ -1692,7 +1857,7 @@ export class EntityManager
     end
   end
 
-  local function completeFlush(inserts: any[], updates: any[], collectionChanges: any[], deletes: any[]): void
+  local function completeFlush(inserts: any[], writes: { [any]: any }, updates: any[], collectionChanges: any[], deletes: any[], pendingAdds: any[]): void
     if #self._transactions > 0 then
       for _, entity in ipairs(inserts) do
         self:rememberWritten(entity, nil)
@@ -1712,22 +1877,23 @@ export class EntityManager
     end
 
     for _, entity in ipairs(inserts) do
-      ChangeTracker.markClean(entity)
-      self._loader:register(self:requireMetadata(entity), entity)
-      self._insertSet[entity] = nil
+      if self._insertSet[entity] then
+        ChangeTracker.markWritten(entity, writes[entity])
+        self._loader:register(self:requireMetadata(entity), entity)
+        self._insertSet[entity] = nil
+      end
     end
 
     for _, update in ipairs(updates) do
+      ChangeTracker.markWritten(update.entity, update.write)
       local versionColumn = (update.metadata as EntityMetadata).versionColumn
-      if versionColumn ~= nil and update.newVersion ~= nil then
+      if versionColumn ~= nil and update.newVersion ~= nil and ChangeTracker.isManaged(update.entity) then
         ChangeTracker.setClean(update.entity, versionColumn.fieldName, update.newVersion)
       end
-
-      ChangeTracker.markClean(update.entity)
     end
 
     for _, change in ipairs(collectionChanges) do
-      change.collection:commit()
+      change.collection:commit(change.written)
     end
 
     for _, entity in ipairs(deletes) do
@@ -1743,20 +1909,30 @@ export class EntityManager
     end
 
     self._inserts = remaining
-    for _, entity in ipairs(self._loader:getManagedEntities()) do
-      for _, relation in ipairs(self:requireMetadata(entity).relations) do
-        if relation:isToMany() then
-          local collection = ChangeTracker.getValues(entity)[relation.fieldName]
-          if Collection.isCollection(collection) then
-            collection:forgetPendingAdds()
-          end
-        end
-      end
+    for _, pending in ipairs(pendingAdds) do
+      pending.collection:forgetPendingAdds(pending.items)
+    end
 
-      if not ChangeTracker.isDirty(entity) then
+    for _, entity in ipairs(self._loader:getManagedEntities()) do
+      if ChangeTracker.isDirty(entity) or self:hasPendingCollectionChanges(entity) then
+        self._loader:pin(entity)
+      else
         self._loader:unpin(entity)
       end
     end
+  end
+
+  local function hasPendingCollectionChanges(entity: any): boolean
+    for _, relation in ipairs(self:requireMetadata(entity).relations) do
+      if relation:isToMany() then
+        local collection = ChangeTracker.getValues(entity)[relation.fieldName]
+        if Collection.isCollection(collection) and (collection:hasPendingChanges() or #collection:getPendingAdds() > 0) then
+          return true
+        end
+      end
+    end
+
+    return false
   end
 end
 
@@ -1777,6 +1953,11 @@ export class Transaction
   --- Returns the EntityManager the transaction runs on.
   function getEntityManager(): EntityManager
     return self._entityManager
+  end
+
+  --- Returns why the transaction ended, nil while it is active or after it was committed.
+  function getEndReason(): string?
+    return self._endReason
   end
 
   --- Returns the nesting level, 1 for the outermost transaction.

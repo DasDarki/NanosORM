@@ -30,16 +30,16 @@ end
 
 local async function commitWithDefer(em: EntityManager): any
   local tx = await em:beginTransaction()
-  defer tx:rollback()
+  defer tx!:rollback()
   local guild = new GuildModel()
   guild.name = "Deferred"
   em:persist(guild)
-  return await tx:commit()
+  return await tx!:commit()
 end
 
 local async function failWithDefer(em: EntityManager): any
   local tx = await em:beginTransaction()
-  defer tx:rollback()
+  defer tx!:rollback()
   local guild = new GuildModel()
   guild.name = "Never"
   em:persist(guild)

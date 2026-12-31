@@ -17,6 +17,7 @@ export class Collection<T>
   local _insertions: { [any]: boolean } = {}
   local _deletions: { [any]: boolean } = {}
   local _cleared: boolean = false
+  local _clearCount: number = 0
   local _orphans: { [any]: boolean } = {}
   local _pendingAdds: { [any]: boolean } = {}
 
@@ -112,6 +113,7 @@ export class Collection<T>
       end
 
       self._cleared = true
+      self._clearCount = self._clearCount + 1
       self._insertions = {}
       self._deletions = {}
       return
@@ -272,10 +274,10 @@ export class Collection<T>
     return result
   end
 
-  --- Forgets the items added while the collection was not loaded, after they were flushed. Used by the ORM.
-  function forgetPendingAdds(): void
-    if next(self._pendingAdds) ~= nil then
-      self._pendingAdds = {}
+  --- Forgets the given items added while the collection was not loaded, after they were flushed. Used by the ORM.
+  function forgetPendingAdds(items: any[]): void
+    for _, item in ipairs(items) do
+      self._pendingAdds[item] = nil
     end
   end
 
@@ -320,11 +322,34 @@ export class Collection<T>
     return result
   end
 
-  --- Forgets the recorded changes after they were written. Used by the ORM.
-  function commit(): void
-    self._insertions = {}
-    self._deletions = {}
+  --- Returns the recorded changes that are about to be written. Used by the ORM.
+  function captureChanges(): any
+    return { insertions = self:getInsertions(), deletions = self:getDeletions(), isCleared = self._cleared, clearCount = self._clearCount }
+  end
+
+  --- Forgets the captured changes after they were written. Changes made since then are kept, and undoing a written change is recorded
+  --- as a new change. Used by the ORM.
+  function commit(written: any): void
+    if self._clearCount ~= written.clearCount then
+      return
+    end
+
     self._cleared = false
+    for _, item in ipairs(written.insertions) do
+      if self._insertions[item] then
+        self._insertions[item] = nil
+      else
+        self._deletions[item] = true
+      end
+    end
+
+    for _, item in ipairs(written.deletions) do
+      if self._deletions[item] then
+        self._deletions[item] = nil
+      else
+        self._insertions[item] = true
+      end
+    end
   end
 
   --- Adds an item without updating the other side. Returns whether it was added. Used by the ORM.

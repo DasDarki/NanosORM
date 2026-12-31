@@ -1,0 +1,56 @@
+--- Runs tasks in order as soon as they are allowed to. A task is a table with a run function and the fields its owner uses to decide.
+--- The selector returns the position of the next task that may run, or nil if all of them have to wait.
+export class TaskQueue
+
+  local _tasks: any[] = {}
+  local _selectNext: (any[]) -> number?
+  local _draining: boolean = false
+
+  constructor(selectNext: (any[]) -> number?)
+    self._selectNext = selectNext
+  end
+
+  --- Adds a task and runs it right away if it does not have to wait. Errors of the task are raised only if it runs right away.
+  function add(task: any): void
+    table.insert(self._tasks, task)
+    self:runTasks(task)
+  end
+
+  --- Runs all tasks that do not have to wait anymore, called whenever something they waited for has ended. Their errors are printed,
+  --- because the caller has nothing to do with them. Calls from within a task return at once and leave the work to the outer call,
+  --- so long queues do not overflow the stack.
+  function drain(): void
+    if self._draining then
+      return
+    end
+
+    self._draining = true
+    self:runTasks(nil)
+    self._draining = false
+  end
+
+  local function runTasks(ownTask: any): void
+    while true do
+      local position = self._selectNext(self._tasks)
+      if position == nil then
+        return
+      end
+
+      local task = table.remove(self._tasks, position)
+      if task == ownTask then
+        local finished, ownFailure = pcall(task.run)
+        self:drain()
+        if not finished then
+          error(ownFailure, 0)
+        end
+
+        return
+      end
+
+      local ok, failure = xpcall(task.run, debug.traceback)
+      if not ok then
+        print("[nanos-orm] a waiting task failed: " .. tostring(failure))
+      end
+    end
+  end
+end

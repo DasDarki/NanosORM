@@ -1,4 +1,4 @@
-import { entity } from "nanos-orm"
+import { entity, EntityManager } from "nanos-orm"
 
 local Item = entity("Item")
   :column("id", "integer"):id()
@@ -43,6 +43,16 @@ local async function throwAfterFlush(em: any): boolean
   error("boom")
 end
 
+local async function renameInFork(em: EntityManager, name: string, outcome: any): (boolean, string?)
+  local ok, err = await em:fork():transactional(async function(tx: any): any
+    local item = await tx:getRepository(Item):findOneBy({ name = "kept" })
+    item.name = name
+    await tx:flush()
+    return outcome
+  end)
+  return ok, err
+end
+
 export function run(em: any, check: (string, any, any) -> void): void
   em:createSchema(function(_: boolean, _: string?): void end)
   commitWithDefer(em, function(active: boolean): void
@@ -56,4 +66,13 @@ export function run(em: any, check: (string, any, any) -> void): void
   check("error propagated", ok, false)
   check("defer rolls back on error", count(em, "thrown"), 0)
   check("connection free after error", count(em, "kept"), 1)
+  renameInFork(em, "cancelled", "not allowed", function(renamed: boolean, reason: string?): void
+    check("fork transaction cancelled", renamed, false)
+    check("fork transaction reports the reason", reason, "not allowed")
+    check("fork transaction rolled back", count(em, "cancelled"), 0)
+  end)
+  renameInFork(em, "renamed", true, function(renamed: boolean, _: string?): void
+    check("fork transaction committed", renamed, true)
+    check("fork transaction stored", count(em, "renamed"), 1)
+  end)
 end

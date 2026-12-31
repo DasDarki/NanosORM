@@ -1,3 +1,21 @@
+local function deepCopy(value: any): any
+  if type(value) ~= "table" then
+    return value
+  end
+
+  local result: any = {}
+  for key, item in pairs(value) do
+    result[key] = deepCopy(item)
+  end
+
+  local metatable = getmetatable(value)
+  if type(metatable) == "table" then
+    setmetatable(result, metatable)
+  end
+
+  return result
+end
+
 local function canonicalize(value: any): string
   local valueType = type(value)
   if valueType == "table" then
@@ -65,9 +83,16 @@ export class Json<T>
     return canonicalize(self._value) ~= self._snapshot
   end
 
-  --- Marks the current value as saved.
-  function markClean(): void
-    self._snapshot = canonicalize(self._value)
+  --- Marks the current value as saved, or the value of the given copy if that one was saved.
+  function markClean(saved: Json<T>? = nil): void
+    self._snapshot = canonicalize((saved ?? self)._value)
+  end
+
+  --- Returns a copy that does not change with this object. The ORM writes it, so changes made while it is saved are not lost.
+  function copy(): Json<T>
+    local result = new Json(deepCopy(self._value))
+    result._snapshot = self._snapshot
+    return result
   end
 
   --- Returns the value encoded as JSON.

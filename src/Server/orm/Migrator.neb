@@ -450,6 +450,10 @@ export class Migrator
 
   local async function runStep(migration: any, direction: string): string?
     local connection = self:getConnection()
+    if connection:isLocked() then
+      return "Migrations cannot run inside of a transaction"
+    end
+
     local platform = connection:getPlatform()
     local version = tostring(migration.version)
     local ok, statements = pcall(statementsOf, migration[direction])
@@ -459,8 +463,10 @@ export class Migrator
 
     local transactional = connection:supportsTransactions()
     if transactional then
-      local _, beginErr = await connection:execute(platform:getBeginTransactionSql(), connection:createParams())
+      connection = await connection:acquire()
+      local _, beginErr = await connection:executeControl(platform:getBeginTransactionSql())
       if beginErr ~= nil then
+        connection:release()
         return beginErr
       end
     end
@@ -492,14 +498,20 @@ export class Migrator
 
     if failure ~= nil then
       if transactional then
-        await connection:execute(platform:getRollbackSql(), connection:createParams())
+        await connection:executeControl(platform:getRollbackSql())
+        connection:release()
       end
 
       return failure
     end
 
     if transactional then
-      local _, commitErr = await connection:execute(platform:getCommitSql(), connection:createParams())
+      local _, commitErr = await connection:executeControl(platform:getCommitSql())
+      if commitErr ~= nil then
+        await connection:executeControl(platform:getRollbackSql())
+      end
+
+      connection:release()
       return commitErr
     end
 

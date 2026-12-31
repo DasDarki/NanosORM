@@ -82,6 +82,31 @@ Use `geography = true` or `Geography` for PostGIS geography columns. `Geometry.f
 parse geometry values, and `toWkt` and `toEwkt` serialize them. `Geometry.fromVector` and `Geometry.fromVector3D` create a Point
 from a nanos world `Vector`, `toVector` converts a Point back, and geometry columns also accept a `Vector` when writing.
 
+### Concurrent work
+
+Queries are asynchronous, so the code of several players runs interleaved. Start transactions on a fork, which has its own entities and
+transaction. Otherwise a transaction of another player on the same `EntityManager` is nested into the active one and shares its rollback.
+
+```nebra
+local ok, err = await em:fork():transactional(async function(tx: any): any
+  local player = await tx:find(PlayerModel, playerId)
+  if player.bank:compareTo(price) < 0 then
+    return "not enough money"
+  end
+
+  player.bank = player.bank:minus(price)
+  return true
+end)
+```
+
+- Transactions and flushes run one after another on the connection, statements of other callers wait meanwhile. Every statement in them
+  takes about one server tick, so keep them short and do not wait for players in them.
+- Use only the fork inside of its transaction. Awaiting a query of the original `EntityManager` there waits until the timeout.
+- Entities belong to the `EntityManager` that loaded them. After a fork changed a row, call `refresh` on an entity the original one holds,
+  and use `@Version` to detect conflicting changes.
+- Changes of entities that stay loaded, like those of online players, need no transaction: change them without awaiting in between and
+  call `flush`, which writes them together.
+
 ## Documentation
 
 Everything is documented in the [wiki](https://github.com/DasDarki/NanosORM/wiki), with every topic shown for Nebra and for Lua.

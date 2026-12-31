@@ -209,6 +209,9 @@ declare interface NanosORMEntityManager
     method nativeQuery(sql: string, params: any[]?, options: { entity: any, with: any }?, callback: (any[]?, string?) -> void): nil
     --- Runs a statement written by hand with ? placeholders and passes the number of affected rows.
     method nativeExecute(sql: string, params: any[]?, callback: (number?, string?) -> void): nil
+    --- Creates an EntityManager with its own entities, flushes and transactions on the same connection, for work that must not mix with
+    --- that of other callers: await em:fork():transactional(async function(em) ... end). Use only the fork inside of its transaction.
+    method fork(): NanosORMEntityManager
     --- Runs work(em, done) in a transaction on this EntityManager. It is flushed and committed when work finishes, returning false
     --- or an error text rolls back. Transactions nest, only the outermost commits. options.timeout rolls back after that many seconds,
     --- 30 by default, 0 disables it.
@@ -228,6 +231,7 @@ declare interface NanosORMEntityManager
     method isRollbackOnly(): boolean
     --- Loads relations of loaded entities with one query per relation and level, for example load(users, { "houses", "guild.leader" }).
     method load(entities: any, paths: any, callback: (boolean, string?) -> void): nil
+    --- Writes all changes. A flush requested while another one runs starts after it, changes made during a flush stay pending.
     method flush(callback: ((boolean, string?) -> void)?): nil
 end
 
