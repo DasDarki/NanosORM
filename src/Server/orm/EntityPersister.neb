@@ -245,6 +245,8 @@ export class EntityPersister
   --- Builds a SELECT for all entities matching the criteria. The extra table may add joins (a SQL string), columns (an array),
   --- where (a function receiving the parameters and returning an additional condition) and aliases (to-one joins already in joins,
   --- from "alias.field" to their alias, which criteria paths reuse instead of joining the same relation again).
+  --- With the lock option the found rows are locked until the transaction ends. Without order and limit they are locked in the order
+  --- of their ids, so queries locking the same rows do not end in a deadlock.
   function buildSelect(criteria: any, options: any, extra: any = nil): (string, QueryParams)
     local params = self._connection:createParams()
     local context = self:createContext()
@@ -274,6 +276,11 @@ export class EntityPersister
       end
     end
 
+    local locksRows = options ~= nil and options.lock == true
+    if locksRows and order == "" and options.limit == nil then
+      order = " ORDER BY " .. self:qualify(ROOT_ALIAS, self._metadata:getIdColumn().columnName)
+    end
+
     local sql = "SELECT " .. table.concat(columns, ", ") .. " FROM " .. self:quotedTable() .. " " .. ROOT_ALIAS
     if extra ~= nil and extra.joins ~= nil and extra.joins ~= "" then
       sql = sql .. " " .. extra.joins
@@ -282,6 +289,10 @@ export class EntityPersister
     sql = sql .. self:joinsOf(context) .. where .. order
     if options ~= nil then
       sql = sql .. self._connection:getPlatform():getLimitSql(tonumber(options.limit), tonumber(options.offset))
+    end
+
+    if locksRows then
+      sql = sql .. self._connection:getPlatform():getRowLockSql(ROOT_ALIAS)
     end
 
     return sql, params

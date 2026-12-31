@@ -14,6 +14,8 @@ import { getCallingPackage } from "./PackageScope"
 --- Options: packages, the nanos world packages whose entities the schema operations like autoMigrate manage besides the package calling
 --- connect, or "*" for the entities of all packages. The calling package is read from the call stack, which a Lua tail call like
 --- "return NanosORM.connect(...)" removes, in that case the EntityManager manages the entities of all packages.
+--- transactionConnections, how many more connections are opened to run transactions and flushes of forks at the same time, 0 by default.
+--- See EntityManager.fork for what changes with them. SQLite can only write one transaction at a time and ignores the option.
 export function connect(engine: DatabaseEngine, connectionString: string, poolSize: number = 1, options: any = nil): EntityManager
   return EntityManager.create(engine, connectionString, poolSize, options)
 end
@@ -25,8 +27,11 @@ export function createMigrator(entityManager: EntityManager, options: any = nil)
 end
 
 --- Creates an EntityManager for a custom driver and platform, for example a driver for another database API or a test driver.
+--- The option transactionDrivers takes an array of drivers with one connection each and replaces transactionConnections of connect.
 export function connectWith(driver: Driver, platform: Platform, options: any = nil): EntityManager
-  return new EntityManager(new Connection(driver, platform), options)
+  local connection = new Connection(driver, platform)
+  connection:setTransactionDrivers(options ~= nil and options.transactionDrivers or {})
+  return new EntityManager(connection, options)
 end
 
 --- Starts the mapping of an entity. Pass a class table, or a class name to create a new Lua class. The table name is derived from the class name if omitted.

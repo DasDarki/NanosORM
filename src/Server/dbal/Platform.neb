@@ -3,6 +3,17 @@ import { TimeZone } from "../types/TimeZone"
 
 local DATETIME_FORMAT = new StringDateFormat("yyyy-MM-dd HH:mm:ss.SSS", TimeZone.UTC)
 local ISO_UTC_FORMAT = new ISODateFormat(TimeZone.UTC)
+local LOCK_TIMEOUT_SECONDS = 10
+
+local function hasErrorCode(err: string, codes: string[]): boolean
+  for _, code in ipairs(codes) do
+    if string.find(err, "(" .. code .. ")", 1, true) ~= nil then
+      return true
+    end
+  end
+
+  return false
+end
 
 --- Describes the SQL dialect of a database. The base class generates standard SQL, subclasses override what their database does differently.
 --- Column types ask the platform for type names and value conversions instead of checking the database engine themselves.
@@ -247,6 +258,32 @@ export abstract class Platform
     return {}
   end
 
+  --- Returns whether several connections can run transactions that write at the same time.
+  function supportsConcurrentTransactions(): boolean
+    return true
+  end
+
+  --- Returns the statements that are run once before the first query of a connection used only for transactions.
+  function getTransactionConnectionInitSql(): string[]
+    return self:getConnectionInitSql()
+  end
+
+  --- Returns the end of a SELECT that locks the rows of the table with the given alias until the transaction ends.
+  function getRowLockSql(alias: string): string
+    return " FOR UPDATE"
+  end
+
+  --- Returns whether an error means that the transaction lost against another one, like a deadlock, and can be run again. The code of
+  --- the database is expected in parentheses, as the Database class of nanos world reports it.
+  function isConflict(err: string): boolean
+    return false
+  end
+
+  --- Returns whether an error of a statement ends the transaction around it, so nothing after it can be committed anymore.
+  function endsTransaction(err: string): boolean
+    return self:isConflict(err)
+  end
+
   --- Returns the statement that starts a transaction.
   function getBeginTransactionSql(): string
     return "BEGIN"
@@ -316,6 +353,14 @@ export class SQLitePlatform extends Platform
 
   override function isIdentityPrimaryKeyInline(): boolean
     return true
+  end
+
+  override function supportsConcurrentTransactions(): boolean
+    return false
+  end
+
+  override function getRowLockSql(alias: string): string
+    return ""
   end
 
   override function getConnectionInitSql(): string[]
@@ -400,6 +445,18 @@ export class MySQLPlatform extends Platform
     end
 
     return self:buildLimitSql(limit, offset)
+  end
+
+  override function getTransactionConnectionInitSql(): string[]
+    return {
+      "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED",
+      "SET SESSION innodb_lock_wait_timeout = " .. LOCK_TIMEOUT_SECONDS,
+      "SET SESSION autocommit = 0"
+    }
+  end
+
+  override function isConflict(err: string): boolean
+    return hasErrorCode(err, { "1213", "1020" })
   end
 
   override function getBeginTransactionSql(): string
@@ -498,6 +555,22 @@ export class PostgreSQLPlatform extends Platform
     end
 
     return "ST_GeomFromEWKT(" .. placeholder .. ")"
+  end
+
+  override function getTransactionConnectionInitSql(): string[]
+    return { "SET lock_timeout = " .. (LOCK_TIMEOUT_SECONDS * 1000) }
+  end
+
+  override function getRowLockSql(alias: string): string
+    return " FOR UPDATE OF " .. alias
+  end
+
+  override function isConflict(err: string): boolean
+    return hasErrorCode(err, { "40P01", "40001" })
+  end
+
+  override function endsTransaction(err: string): boolean
+    return true
   end
 
   override function getSpatialExtensionSql(): string?

@@ -108,6 +108,7 @@ export class EntityLoader
   local _persisters: { [any]: EntityPersister } = {}
   local _identityMap: { [any]: { [string]: any } } = {}
   local _pinned: { [any]: boolean } = {}
+  local _current: { [any]: boolean } = setmetatable({}, { __mode = "k" })
   local _loadListener: ((any) -> void)? = nil
 
   constructor(connection: Connection)
@@ -221,6 +222,33 @@ export class EntityLoader
     return entities
   end
 
+  --- Forgets which entities are current, called when a transaction starts or ends.
+  function resetCurrent(): void
+    self._current = setmetatable({}, { __mode = "k" })
+  end
+
+  --- Remembers that nobody else can change the row of the entity until the transaction ends, because it was locked or written in it.
+  function markCurrent(entity: any): void
+    if self._connection:isLocked() then
+      self._current[entity] = true
+    end
+  end
+
+  --- Returns whether a loaded entity has to be read again, because its row should be locked but another transaction could have
+  --- changed it since it was loaded.
+  function isOutdated(entity: any, lock: boolean): boolean
+    return lock and not self._current[entity]
+  end
+
+  --- Returns whether a query with the given options locks its rows.
+  function locksRows(options: any): boolean
+    if options ~= nil and options.lock ~= nil then
+      return options.lock == true
+    end
+
+    return self._connection:locksReads()
+  end
+
   --- Returns the managed entity for the id. Unknown ids get an uninitialized reference that only knows its id until it is loaded.
   function getReference(metadata: EntityMetadata, id: any): any
     local persister = self:getPersister(metadata)
@@ -267,8 +295,9 @@ export class EntityLoader
   end
 
   --- Creates or completes the entity stored in a row under the given alias, or under the plain column names without alias, and returns it.
-  --- Known initialized entities are returned unchanged.
-  function hydrate(queried: EntityMetadata, row: any, alias: string?): any
+  --- Known initialized entities are returned unchanged, unless their row was locked by the query. Then they get its values, except for
+  --- fields with pending changes.
+  function hydrate(queried: EntityMetadata, row: any, alias: string?, locked: boolean = false): any
     local metadata = self:getPersister(queried):resolveRowMetadata(row, alias)
     local persister = self:getPersister(metadata)
     local data = persister:readRow(row, alias)
@@ -278,6 +307,11 @@ export class EntityLoader
 
     local known = self:lookup(metadata, data.key)
     if known ~= nil and ChangeTracker.isInitialized(known) then
+      if self:isOutdated(known, locked) then
+        self:applyRow(metadata, known, data, true)
+        self:markCurrent(known)
+      end
+
       return known
     end
 
@@ -312,6 +346,10 @@ export class EntityLoader
       self:register(metadata, entity)
     end
 
+    if locked then
+      self:markCurrent(entity)
+    end
+
     local loadListener = self._loadListener
     if loadListener ~= nil then
       loadListener(entity)
@@ -326,7 +364,8 @@ export class EntityLoader
     local persister = self:getPersister(metadata)
     local criteria: any = {}
     criteria[metadata:getIdColumn().fieldName] = entity[metadata:getIdColumn().fieldName]
-    local sql, params = persister:buildSelect(criteria, { withDeleted = true, limit = 1 })
+    local lock = self._connection:locksReads()
+    local sql, params = persister:buildSelect(criteria, { withDeleted = true, limit = 1, lock = lock })
     self._connection:select(sql, params, function(rows: any[]?, err: string?): void
       if rows == nil then
         callback(false, err)
@@ -339,20 +378,9 @@ export class EntityLoader
         return
       end
 
-      local data = persister:readRow(row, persister:getRootAlias())
-      for _, column in ipairs(metadata.columns) do
-        ChangeTracker.setClean(entity, column.fieldName, data.values[column.fieldName])
-      end
-
-      for _, embedded in ipairs(metadata.embeddeds) do
-        ChangeTracker.setClean(entity, embedded.fieldName, data.values[embedded.fieldName])
-      end
-
-      for _, relation in ipairs(metadata.relations) do
-        if relation:hasJoinColumn() then
-          local foreignKey = data.foreignKeys[relation.fieldName]
-          ChangeTracker.setClean(entity, relation.fieldName, foreignKey ~= nil and self:getReference(relation:getTarget(), foreignKey) or nil)
-        end
+      self:applyRow(metadata, entity, persister:readRow(row, persister:getRootAlias()), false)
+      if lock then
+        self:markCurrent(entity)
       end
 
       ChangeTracker.markInitialized(entity)
@@ -360,8 +388,32 @@ export class EntityLoader
     end)
   end
 
+  local function applyRow(metadata: EntityMetadata, entity: any, data: any, keepsChanges: boolean): void
+    local function apply(fieldName: string, value: any): void
+      if not keepsChanges or not ChangeTracker.isDirty(entity, fieldName) then
+        ChangeTracker.setClean(entity, fieldName, value)
+      end
+    end
+
+    for _, column in ipairs(metadata.columns) do
+      apply(column.fieldName, data.values[column.fieldName])
+    end
+
+    for _, embedded in ipairs(metadata.embeddeds) do
+      apply(embedded.fieldName, data.values[embedded.fieldName])
+    end
+
+    for _, relation in ipairs(metadata.relations) do
+      if relation:hasJoinColumn() then
+        local foreignKey = data.foreignKeys[relation.fieldName]
+        apply(relation.fieldName, foreignKey ~= nil and self:getReference(relation:getTarget(), foreignKey) or nil)
+      end
+    end
+  end
+
   --- Finds the entities matching the criteria. The with option names relations to load as paths, for example { "owner", "houses.rooms" }.
-  --- Eager relations are added to them, unless the eager option is false.
+  --- Eager relations are added to them, unless the eager option is false. If the query locks its rows, to-one relations are loaded with
+  --- queries of their own as well, so their rows are locked too.
   function query(metadata: EntityMetadata, criteria: any, options: any, callback: (any[]?, string?) -> void): void
     local tree = parsePaths(options ~= nil and options.with or nil)
     if options == nil or options.eager ~= false then
@@ -401,13 +453,14 @@ export class EntityLoader
       end
     end
 
-    self:loadTree(unique(list), tree, function(err: string?): void
+    self:loadTree(unique(list), tree, self._connection:locksReads(), function(err: string?): void
       callback(err == nil, err)
     end)
   end
 
   local async function runQuery(metadata: EntityMetadata, criteria: any, options: any, extra: any, tree: any): any
     local persister = self:getPersister(metadata)
+    local lock = self:locksRows(options)
     local joins: any[] = {}
     local deferred: any[] = {}
     local joinSql: string[] = {}
@@ -422,7 +475,7 @@ export class EntityLoader
         end
 
         local subtree = node[field]
-        if relation:isToOne() then
+        if relation:isToOne() and not lock then
           counter = counter + 1
           local joinAlias = "t" .. counter
           local target = relation:getTarget()
@@ -467,7 +520,12 @@ export class EntityLoader
       merged.where = extra.where
     end
 
-    local sql, params = persister:buildSelect(criteria, options, merged)
+    local selectOptions: any = { lock = lock }
+    for key, value in pairs(options ?? {}) do
+      selectOptions[key] = value
+    end
+
+    local sql, params = persister:buildSelect(criteria, selectOptions, merged)
     local rows, err = await self._connection:select(sql, params)
     if rows == nil then
       return { error = err }
@@ -483,7 +541,7 @@ export class EntityLoader
           rowEntities[join.alias] = self:hydrate(join.metadata, row, join.alias)
         end
 
-        local root = self:hydrate(metadata, row, persister:getRootAlias())
+        local root = self:hydrate(metadata, row, persister:getRootAlias(), lock)
         rowEntities[persister:getRootAlias()] = root
         table.insert(roots, root)
         for _, join in ipairs(joins) do
@@ -510,7 +568,7 @@ export class EntityLoader
     for _, item in ipairs(deferred) do
       local parents = unique(byAlias[item.alias] ?? {})
       if #parents > 0 then
-        local loadErr = await self:loadRelation(parents, item.relation, item.subtree)
+        local loadErr = await self:loadRelation(parents, item.relation, item.subtree, lock)
         if loadErr ~= nil then
           return { error = loadErr }
         end
@@ -520,7 +578,7 @@ export class EntityLoader
     return { entities = unique(roots), roots = roots, rows = rows }
   end
 
-  local async function loadTree(entities: any[], tree: any): string?
+  local async function loadTree(entities: any[], tree: any, lock: boolean): string?
     for _, field in ipairs(sortedKeys(tree)) do
       local groups: { [any]: any[] } = {}
       local order: any[] = {}
@@ -544,7 +602,7 @@ export class EntityLoader
       end
 
       for _, relation in ipairs(order) do
-        local err = await self:loadRelation(groups[relation], relation as RelationMetadata, tree[field])
+        local err = await self:loadRelation(groups[relation], relation as RelationMetadata, tree[field], lock)
         if err ~= nil then
           return err
         end
@@ -554,7 +612,7 @@ export class EntityLoader
     return nil
   end
 
-  local async function loadRelation(parents: any[], relation: RelationMetadata, subtree: any): string?
+  local async function loadRelation(parents: any[], relation: RelationMetadata, subtree: any, lock: boolean): string?
     local target = relation:getTarget()
     local loadedBefore: any[] = {}
     if relation:hasJoinColumn() then
@@ -563,7 +621,7 @@ export class EntityLoader
       for _, parent in ipairs(parents) do
         local reference = parent[relation.fieldName]
         if reference ~= nil then
-          if ChangeTracker.isInitialized(reference) then
+          if ChangeTracker.isInitialized(reference) and not self:isOutdated(reference, lock) then
             table.insert(loadedBefore, reference)
           else
             table.insert(ids, reference[idField])
@@ -574,7 +632,7 @@ export class EntityLoader
       for _, part in ipairs(chunk(unique(ids), BATCH_SIZE)) do
         local criteria: any = {}
         criteria[idField] = Expr.isIn(part)
-        local result = await self:runQuery(target, criteria, { withDeleted = true }, nil, subtree)
+        local result = await self:runQuery(target, criteria, { withDeleted = true, lock = lock }, nil, subtree)
         if result.error ~= nil then
           return result.error
         end
@@ -585,7 +643,7 @@ export class EntityLoader
       for _, part in ipairs(chunk(parents, BATCH_SIZE)) do
         local criteria: any = {}
         criteria[owningField] = Expr.isIn(part)
-        local result = await self:runQuery(target, criteria, nil, nil, subtree)
+        local result = await self:runQuery(target, criteria, { lock = lock }, nil, subtree)
         if result.error ~= nil then
           return result.error
         end
@@ -617,9 +675,9 @@ export class EntityLoader
       local groups: { [any]: any[] } = {}
       local err: string? = nil
       if relation.kind == RelationKind.OneToMany then
-        err = await self:loadOneToMany(pending, relation, subtree, groups)
+        err = await self:loadOneToMany(pending, relation, subtree, groups, lock)
       else
-        err = await self:loadManyToMany(pending, relation, subtree, groups)
+        err = await self:loadManyToMany(pending, relation, subtree, groups, lock)
       end
 
       if err ~= nil then
@@ -632,19 +690,19 @@ export class EntityLoader
     end
 
     if #loadedBefore > 0 and not isEmptyTree(subtree) then
-      return await self:loadTree(unique(loadedBefore), subtree)
+      return await self:loadTree(unique(loadedBefore), subtree, lock)
     end
 
     return nil
   end
 
-  local async function loadOneToMany(parents: any[], relation: RelationMetadata, subtree: any, groups: { [any]: any[] }): string?
+  local async function loadOneToMany(parents: any[], relation: RelationMetadata, subtree: any, groups: { [any]: any[] }, lock: boolean): string?
     local owningField = relation:getMappedRelation().fieldName
     local target = relation:getTarget()
     for _, part in ipairs(chunk(parents, BATCH_SIZE)) do
       local criteria: any = {}
       criteria[owningField] = Expr.isIn(part)
-      local result = await self:runQuery(target, criteria, { orderBy = relation.orderBy }, nil, subtree)
+      local result = await self:runQuery(target, criteria, { orderBy = relation.orderBy, lock = lock }, nil, subtree)
       if result.error ~= nil then
         return result.error
       end
@@ -664,7 +722,7 @@ export class EntityLoader
     return nil
   end
 
-  local async function loadManyToMany(parents: any[], relation: RelationMetadata, subtree: any, groups: { [any]: any[] }): string?
+  local async function loadManyToMany(parents: any[], relation: RelationMetadata, subtree: any, groups: { [any]: any[] }, lock: boolean): string?
     local target = relation:getTarget()
     local owner = relation:getOwner()
     local ownerPersister = self:getPersister(owner)
@@ -691,7 +749,7 @@ export class EntityLoader
           return selfColumn .. " IN (" .. table.concat(placeholders, ", ") .. ")"
         end
       }
-      local result = await self:runQuery(target, nil, { orderBy = relation.orderBy }, extra, subtree)
+      local result = await self:runQuery(target, nil, { orderBy = relation.orderBy, lock = lock }, extra, subtree)
       if result.error ~= nil then
         return result.error
       end

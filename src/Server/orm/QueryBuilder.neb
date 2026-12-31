@@ -23,6 +23,7 @@ export class QueryBuilder
   local _offset: number? = nil
   local _withDeleted: boolean = false
   local _eager: boolean = true
+  local _lock: boolean? = nil
 
   constructor(repository: Repository)
     self._repository = repository
@@ -94,6 +95,12 @@ export class QueryBuilder
     return self
   end
 
+  --- Defines whether the rows are locked until the transaction ends, see EntityManager.fork for the default.
+  function lock(flag: boolean = true): QueryBuilder
+    self._lock = flag
+    return self
+  end
+
   --- Returns the criteria built so far.
   function getCriteria(): any
     return self._criteria
@@ -101,7 +108,7 @@ export class QueryBuilder
 
   --- Returns the options of the query for Repository.query.
   function getOptions(): any
-    local options: any = { withDeleted = self._withDeleted, eager = self._eager, limit = self._limit, offset = self._offset }
+    local options: any = { withDeleted = self._withDeleted, eager = self._eager, lock = self._lock, limit = self._limit, offset = self._offset }
     if #self._with > 0 then
       options.with = self._with
     end

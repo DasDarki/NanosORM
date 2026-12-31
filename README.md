@@ -99,13 +99,31 @@ local ok, err = await em:fork():transactional(async function(tx: any): any
 end)
 ```
 
-- Transactions and flushes run one after another on the connection, statements of other callers wait meanwhile. Every statement in them
+- By default, transactions and flushes run one after another on the connection, statements of other callers wait meanwhile. Every statement in them
   takes about one server tick, so keep them short and do not wait for players in them.
 - Use only the fork inside of its transaction. Awaiting a query of the original `EntityManager` there waits until the timeout.
 - Entities belong to the `EntityManager` that loaded them. After a fork changed a row, call `refresh` on an entity the original one holds,
   and use `@Version` to detect conflicting changes.
 - Changes of entities that stay loaded, like those of online players, need no transaction: change them without awaiting in between and
   call `flush`, which writes them together.
+
+#### Transactions at the same time
+
+A result arrives with the next server tick, so one connection only manages a few transactions per second. On PostgreSQL and MySQL the
+option `transactionConnections` opens more connections for the transactions and flushes of forks:
+
+```nebra
+local em = NanosORM.connect(DatabaseEngine.PostgreSQL, connectionString, 1, { transactionConnections = 8 })
+```
+
+- Load everything a transaction changes inside of it. Entities loaded there are locked until it ends, so another transaction loading the
+  same row waits and then sees the change. Pass `lock = false` to `query`, or call `lock(false)` on the query builder, for rows you only read.
+- Load several rows of one table with one query, for example `{ id = Expr.isIn({ from, to }) }`. They are locked in the order of their
+  ids. Loading them one by one in different orders can end in a deadlock.
+- After a deadlock the function given to `transactional` runs again, up to 3 times or as often as the option `retries` says. Send messages
+  or spawn things after the transaction, not in it. A fork that already had entities before the transaction gets the error instead.
+- Waiting for a lock ends with an error after 10 seconds. `count`, `aggregate` and native SQL do not lock.
+- SQLite ignores the option, so the same code works with it.
 
 ## Documentation
 

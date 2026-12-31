@@ -28,16 +28,128 @@ export class QueryParams
   end
 end
 
+local EXCLUSIVE_MILLISECONDS = 5000
+
+--- Hands out connections that are only used for transactions. Callers wait in order while all of them are in use.
+export class ConnectionPool
+
+  local _connections: Connection[]
+  local _free: Connection[] = {}
+  local _exclusive: Connection? = nil
+  local _queue: TaskQueue
+
+  constructor(connections: Connection[])
+    self._connections = connections
+    for _, connection in ipairs(connections) do
+      table.insert(self._free, connection)
+    end
+
+    self._queue = new TaskQueue(function(tasks: any[]): number?
+      return self:selectTask(tasks)
+    end)
+  end
+
+  --- Calls the callback with a connection nobody else uses until it is given back. A caller that wants to be alone comes next as
+  --- soon as all connections are given back, and no other is handed out until it is done. Both end after 5 seconds, so callers depending
+  --- on each other cannot block the pool.
+  function borrow(callback: (Connection) -> void, isAlone: boolean = false): void
+    local task: any = { isAlone = isAlone, isPreferred = isAlone }
+    task.run = function(): void
+      local connection = table.remove(self._free) as Connection
+      task.isRunning = true
+      if task.isAlone then
+        self._exclusive = connection
+        Timer.SetTimeout(function(): void
+          if task.isAlone then
+            task.isAlone = false
+            self:endExclusive(connection)
+          end
+        end, EXCLUSIVE_MILLISECONDS)
+      end
+
+      callback(connection)
+    end
+
+    self._queue:add(task)
+  end
+
+  --- Makes a borrowed connection available for the next caller.
+  function giveBack(connection: Connection): void
+    table.insert(self._free, connection)
+    self:endExclusive(connection)
+    self._queue:drain()
+  end
+
+  --- Returns all connections, also the borrowed ones.
+  function getConnections(): Connection[]
+    return self._connections
+  end
+
+  local function selectTask(tasks: any[]): number?
+    if #tasks == 0 or self._exclusive ~= nil then
+      return nil
+    end
+
+    for position, task in ipairs(tasks) do
+      if task.isPreferred then
+        if task.isAlone and #self._free < #self._connections then
+          self:limitWaiting(task)
+          return nil
+        end
+
+        return #self._free > 0 and position or nil
+      end
+    end
+
+    return #self._free > 0 and 1 or nil
+  end
+
+  local function limitWaiting(task: any): void
+    if task.isLimited then
+      return
+    end
+
+    task.isLimited = true
+    Timer.SetTimeout(function(): void
+      if not task.isRunning then
+        task.isAlone = false
+        self._queue:drain()
+      end
+    end, EXCLUSIVE_MILLISECONDS)
+  end
+
+  local function endExclusive(connection: Connection): void
+    if self._exclusive == connection then
+      self._exclusive = nil
+      self._queue:drain()
+    end
+  end
+end
+
 --- Combines a driver, which runs the queries, with a platform, which describes the SQL dialect.
 --- Results are passed to callbacks as (result, error), so they can be awaited in Nebra: local rows, err = await connection:select(sql, params)
 ---
 --- Several sessions can share one connection. A session that locks the connection has it for itself until it unlocks it, statements of
 --- the other sessions wait in a queue meanwhile. This keeps them out of its transaction.
+---
+--- With transaction connections, a session created by createPooledSession borrows one of them for as long as it holds the lock. Its
+--- transactions then run next to those of other sessions, and nobody waits for the shared connection.
 export class Connection
 
   local _driver: Driver
   local _platform: Platform
-  local _root: Connection? = nil
+  local _primary: Connection? = nil
+  local _transactionPool: ConnectionPool? = nil
+  local _pool: ConnectionPool? = nil
+  local _borrowed: Connection? = nil
+  local _locking: boolean = false
+  local _heldTasks: any[] = {}
+  local _pending: number = 0
+  local _idleListeners: (() -> void)[] = {}
+  local _inTransaction: boolean = false
+  local _transactionError: string? = nil
+  local _conflicted: boolean = false
+  local _initStatements: string[]
   local _released: boolean = false
   local _logging: boolean = false
   local _initialized: boolean = false
@@ -51,21 +163,77 @@ export class Connection
   constructor(driver: Driver, platform: Platform)
     self._driver = driver
     self._platform = platform
+    self._initStatements = platform:getConnectionInitSql()
     self._queue = new TaskQueue(function(tasks: any[]): number?
       return self:selectTask(tasks)
     end)
   end
 
-  --- Opens a connection with the nanos world Database class and the platform of the given engine.
-  static function create(engine: DatabaseEngine, connectionString: string, poolSize: number = 1): Connection
-    return new Connection(new NanosDriver(engine, connectionString, poolSize), createPlatform(engine))
+  --- Opens a connection with the nanos world Database class and the platform of the given engine. The transaction connections are
+  --- opened as well if the database can run several transactions at once.
+  static function create(engine: DatabaseEngine, connectionString: string, poolSize: number = 1, transactionConnections: number = 0): Connection
+    local connection = new Connection(new NanosDriver(engine, connectionString, poolSize), createPlatform(engine))
+    if connection._platform:supportsConcurrentTransactions() then
+      local drivers: Driver[] = {}
+      for _ = 1, transactionConnections do
+        table.insert(drivers, new NanosDriver(engine, connectionString, 1))
+      end
+
+      connection:setTransactionDrivers(drivers)
+    end
+
+    return connection
+  end
+
+  --- Sets the drivers whose connections run the transactions of pooled sessions. Each of them has to use exactly one database
+  --- connection. Set them before creating sessions.
+  function setTransactionDrivers(drivers: Driver[]): void
+    if #drivers == 0 then
+      return
+    end
+
+    local connections: Connection[] = {}
+    for _, driver in ipairs(drivers) do
+      if not driver:supportsTransactions() then
+        error("The driver of a transaction connection has to support transactions", 2)
+      end
+
+      local connection = new Connection(driver, self._platform)
+      connection._initStatements = self._platform:getTransactionConnectionInitSql()
+      table.insert(connections, connection)
+    end
+
+    self._transactionPool = new ConnectionPool(connections)
   end
 
   --- Creates another session on this connection. It uses the same driver, but waits while this or another session holds the lock.
   function createSession(): Connection
     local session = new Connection(self._driver, self._platform)
-    session._root = self:getRoot()
+    session._primary = self:getPrimary()
     return session
+  end
+
+  --- Creates another session like createSession that borrows a transaction connection while it holds the lock, if there are any.
+  function createPooledSession(): Connection
+    local session = self:createSession()
+    session._pool = self:getPrimary()._transactionPool
+    return session
+  end
+
+  --- Returns whether this session runs its transactions on connections of their own, next to those of other sessions.
+  function isPooled(): boolean
+    return self._pool ~= nil
+  end
+
+  --- Returns whether queries of entities have to lock their rows, because other transactions run next to the one of this session.
+  function locksReads(): boolean
+    return self._borrowed ~= nil
+  end
+
+  --- Returns whether the last transaction of this session failed because of a conflict with another one, like a deadlock. Running it
+  --- again usually succeeds.
+  function hasConflict(): boolean
+    return self._conflicted
   end
 
   --- Returns the driver.
@@ -80,12 +248,19 @@ export class Connection
 
   --- Returns whether statements can be grouped into transactions.
   function supportsTransactions(): boolean
-    return self._driver:supportsTransactions()
+    return self._pool ~= nil or self._driver:supportsTransactions()
   end
 
   --- Enables or disables printing every query of all sessions.
   function setLogging(enabled: boolean): void
-    self:getRoot()._logging = enabled
+    local primary = self:getPrimary()
+    primary._logging = enabled
+    local pool = primary._transactionPool
+    if pool ~= nil then
+      for _, connection in ipairs(pool:getConnections()) do
+        connection._logging = enabled
+      end
+    end
   end
 
   --- Creates an empty parameter list for a query.
@@ -99,21 +274,34 @@ export class Connection
   end
 
   --- Gives this session the connection for itself, for example for a transaction, and calls the callback once it has it. Statements
-  --- that already run are finished first. Every other session waits until unlock is called.
-  function lock(callback: () -> void): void
+  --- that already run are finished first. Every other session waits until unlock is called. With transaction connections the others
+  --- only wait if isAlone is set, see ConnectionPool.borrow.
+  function lock(callback: () -> void, isAlone: boolean = false): void
     if self:isLocked() then
       error("This session already holds the lock of the connection", 2)
     end
 
-    local root = self:getRoot()
-    self:enqueue({
-      isExclusive = true,
-      isLock = true,
-      run = function(): void
-        root._lockedBy = self
-        callback()
-      end
-    })
+    local pool = self._pool
+    if pool == nil then
+      self:lockRoot(callback)
+      return
+    end
+
+    self._locking = true
+    self:whenIdle(function(): void
+      pool:borrow(function(connection: Connection): void
+        self._borrowed = connection
+        self:lockRoot(function(): void
+          self._locking = false
+          callback()
+          local held = self._heldTasks
+          self._heldTasks = {}
+          for _, task in ipairs(held) do
+            self:submit(task)
+          end
+        end)
+      end, isAlone)
+    end)
   end
 
   --- Releases the lock of this session and continues with the statements that waited for it.
@@ -123,8 +311,15 @@ export class Connection
     end
 
     local root = self:getRoot()
+    local borrowed = self._borrowed
     root._lockedBy = nil
+    self._borrowed = nil
+    self._inTransaction = false
+    self._transactionError = nil
     root._queue:drain()
+    if borrowed ~= nil and self._pool ~= nil then
+      self._pool:giveBack(borrowed)
+    end
   end
 
   --- Returns whether this session holds the lock.
@@ -145,14 +340,23 @@ export class Connection
     end
 
     local session = self:createSession()
-    session:lock(function(): void
-      callback(session)
-    end)
+    session._pool = self._pool
+    local function start(): void
+      session:lock(function(): void
+        callback(session)
+      end)
+    end
+
+    if self._pool == nil then
+      start()
+    else
+      self:whenIdle(start)
+    end
   end
 
   --- Releases an exclusive session and runs the queries that waited for it.
   function release(): void
-    if self._root == nil or not self:isLocked() then
+    if self._primary == nil or not self:isLocked() then
       error("Only an exclusive session can be released", 2)
     end
 
@@ -162,33 +366,73 @@ export class Connection
 
   --- Runs a query that returns rows. The callback receives the rows or an error.
   function select(sql: string, params: QueryParams, callback: (any[]?, string?) -> void): void
-    self:runStatement(sql, params, false, function(values: any[], done: any): void
-      self._driver:select(sql, values, done)
+    self:runStatement(sql, params, false, function(driver: Driver, values: any[], done: any): void
+      driver:select(sql, values, done)
     end, callback)
   end
 
   --- Runs a statement. The callback receives the number of affected rows or an error.
   function execute(sql: string, params: QueryParams, callback: (number?, string?) -> void): void
-    self:runStatement(sql, params, false, function(values: any[], done: any): void
-      self._driver:execute(sql, values, done)
+    self:runStatement(sql, params, false, function(driver: Driver, values: any[], done: any): void
+      driver:execute(sql, values, done)
     end, callback)
   end
 
   --- Runs a statement that starts or ends a transaction. It waits for the running statements, and later ones wait for it, so none of
   --- them ends up on the wrong side of it.
   function executeControl(sql: string, callback: (number?, string?) -> void): void
-    self:runStatement(sql, self:createParams(), true, function(values: any[], done: any): void
-      self._driver:execute(sql, values, done)
+    self:runStatement(sql, self:createParams(), true, function(driver: Driver, values: any[], done: any): void
+      driver:execute(sql, values, done)
     end, callback)
   end
 
-  --- Closes the driver, which ends all sessions.
+  --- Closes the driver and the transaction connections, which ends all sessions.
   function close(): void
     self._driver:close()
+    local pool = self:getPrimary()._transactionPool
+    if pool ~= nil then
+      for _, connection in ipairs(pool:getConnections()) do
+        connection._driver:close()
+      end
+    end
+  end
+
+  local function getPrimary(): Connection
+    return self._primary ?? self
   end
 
   local function getRoot(): Connection
-    return self._root ?? self
+    return self._borrowed ?? self:getPrimary()
+  end
+
+  local function lockRoot(callback: () -> void): void
+    local root = self:getRoot()
+    self:enqueue({
+      isExclusive = true,
+      isLock = true,
+      run = function(): void
+        root._lockedBy = self
+        callback()
+      end
+    })
+  end
+
+  local function whenIdle(callback: () -> void): void
+    if self._pending == 0 then
+      callback()
+    else
+      table.insert(self._idleListeners, callback)
+    end
+  end
+
+  local function submit(task: any): void
+    if self._locking then
+      table.insert(self._heldTasks, task)
+      return
+    end
+
+    self._pending = self._pending + 1
+    self:enqueue(task)
   end
 
   local function enqueue(task: any): void
@@ -216,16 +460,21 @@ export class Connection
     return nil
   end
 
-  local function runStatement(sql: string, params: QueryParams, isControl: boolean, send: (any[], any) -> void, callback: (any, string?) -> void): void
+  local function runStatement(sql: string, params: QueryParams, isControl: boolean, send: (Driver, any[], any) -> void, callback: (any, string?) -> void): void
     if self._released then
       callback(nil, "This exclusive session was released, its transaction is over")
       return
     end
 
-    local root = self:getRoot()
-    self:enqueue({
+    self:submit({
       isExclusive = isControl,
       run = function(): void
+        local root = self:getRoot()
+        if self._transactionError ~= nil and not self:isRollback(sql) then
+          self:finishStatement(callback, nil, self._transactionError)
+          return
+        end
+
         local values = params:getValues()
         root:log(sql, values)
         root._running = root._running + 1
@@ -242,11 +491,12 @@ export class Connection
             root._controlRunning = false
           end
 
+          self:trackTransaction(sql, isControl, err)
           root._queue:drain()
-          self:report(callback, result, err)
+          self:finishStatement(callback, result, err)
         end
 
-        local ok, failure = pcall(send, values, done)
+        local ok, failure = pcall(send, root._driver, values, done)
         if not ok then
           if finished then
             error(failure, 0)
@@ -256,6 +506,66 @@ export class Connection
         end
       end
     })
+  end
+
+  local function isRollback(sql: string): boolean
+    return sql == self._platform:getRollbackSql() or string.match(string.upper(sql), "^%s*ROLLBACK%s.*TO%s") ~= nil
+  end
+
+  local function trackTransaction(sql: string, isControl: boolean, err: string?): void
+    if isControl and err == nil then
+      self._inTransaction = sql == self._platform:getBeginTransactionSql()
+      self._transactionError = nil
+      if self._inTransaction then
+        self._conflicted = false
+      end
+
+      return
+    end
+
+    if not self._inTransaction then
+      return
+    end
+
+    if err == nil then
+      if self:isRollback(sql) then
+        self._transactionError = nil
+      end
+
+      return
+    end
+
+    if self._platform:isConflict(err) then
+      self._conflicted = true
+    end
+
+    if not isControl and self._transactionError == nil and self._platform:endsTransaction(err) then
+      self._transactionError = err
+    end
+  end
+
+  local function finishStatement(callback: (any, string?) -> void, result: any, err: string?): void
+    self._pending = self._pending - 1
+    if #self._idleListeners == 0 or self._pending > 0 then
+      self:report(callback, result, err)
+      return
+    end
+
+    local ok, failure = pcall(function(): void
+      self:report(callback, result, err)
+    end)
+
+    if self._pending == 0 then
+      local listeners = self._idleListeners
+      self._idleListeners = {}
+      for _, listener in ipairs(listeners) do
+        listener()
+      end
+    end
+
+    if not ok then
+      error(failure, 0)
+    end
   end
 
   local function report(callback: (any, string?) -> void, result: any, err: string?): void
@@ -278,7 +588,7 @@ export class Connection
     end
 
     self._initializing = true
-    local statements = self._platform:getConnectionInitSql()
+    local statements = self._initStatements
     local index = 0
     local function runNext(): void
       index = index + 1

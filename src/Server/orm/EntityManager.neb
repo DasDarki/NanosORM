@@ -45,7 +45,8 @@ end
 ---
 ---     local users, err = await em:getRepository(UserModel):query({ level = 1 }, { with = { "guild", "houses" } })
 ---
---- Options are tables with the optional keys with (relation paths to load), orderBy (an array like { "createdAt DESC" }), limit, offset and withDeleted.
+--- Options are tables with the optional keys with (relation paths to load), orderBy (an array like { "createdAt DESC" }), limit, offset, withDeleted
+--- and lock (whether the rows are locked until the transaction ends, see EntityManager.fork for the default).
 export class Repository
 
   local _entityManager: EntityManager
@@ -192,6 +193,7 @@ export class EntityManager
   local _transactionStarting: boolean = false
   local _rollbackOnly: boolean = false
   local _transactionEnding: boolean = false
+  local _startsAlone: boolean = false
   local _transactionTimer: number? = nil
   local _transactionGeneration: number = 0
   local _writtenInTransaction: { [any]: boolean } = {}
@@ -229,7 +231,12 @@ export class EntityManager
 
   --- Opens a connection with the nanos world Database class and creates an EntityManager for it.
   static function create(engine: DatabaseEngine, connectionString: string, poolSize: number = 1, options: any = nil): EntityManager
-    return new EntityManager(Connection.create(engine, connectionString, poolSize), options)
+    local transactionConnections = tonumber(options ~= nil and options.transactionConnections or 0)
+    if transactionConnections == nil or transactionConnections < 0 or transactionConnections % 1 ~= 0 then
+      error("The option transactionConnections has to be a whole number", 2)
+    end
+
+    return new EntityManager(Connection.create(engine, connectionString, poolSize, transactionConnections), options)
   end
 
   --- Creates an EntityManager for one unit of work, like handling a request of a player. It uses the same database connection, but has
@@ -240,12 +247,17 @@ export class EntityManager
   ---       player.gold = player.gold - 10
   ---     end)
   ---
-  --- While a transaction of one EntityManager runs, the statements of all others on the connection wait. So use only the fork inside of
-  --- its transaction: awaiting a query of the original EntityManager there waits until the transaction times out.
+  --- Without transaction connections, the statements of all others on the connection wait while a transaction of one EntityManager runs.
+  --- With the option transactionConnections of connect, transactions and flushes of forks run on connections of their own, so several
+  --- of them run at the same time. Entities are then loaded with a row lock inside of these transactions: another transaction loading
+  --- the same row waits until this one ends and sees its changes. The query option lock = false reads without waiting, for rows that are
+  --- not changed. count, aggregate and nativeQuery never lock. Relations that were loaded before the transaction are not read again.
+  ---
+  --- Use only the fork inside of its transaction: awaiting the original EntityManager there may wait until the transaction times out.
   --- An error raised after a query inside of the transaction rolls it back at once.
   --- Entities belong to the EntityManager that loaded them, load them again in the fork instead of passing them on.
   function fork(): EntityManager
-    local result = new EntityManager(self._connection:createSession())
+    local result = new EntityManager(self._connection:createPooledSession())
     result._packageName = self._packageName
     result._schemaPackages = self._schemaPackages
     result._allPackages = self._allPackages
@@ -515,13 +527,11 @@ export class EntityManager
 
     if known ~= nil and ChangeTracker.isInitialized(known) then
       local softDeleteColumn = metadata.softDeleteColumn
-      if softDeleteColumn ~= nil and known[softDeleteColumn.fieldName] ~= nil then
-        callback(nil, nil)
-      else
-        callback(known, nil)
+      local isDeleted = softDeleteColumn ~= nil and known[softDeleteColumn.fieldName] ~= nil
+      if isDeleted or not self._loader:isOutdated(known, self._loader:locksRows(nil)) then
+        callback(not isDeleted and known or nil, nil)
+        return
       end
-
-      return
     end
 
     local criteria: any = {}
@@ -717,6 +727,11 @@ export class EntityManager
   --- Transactions can be nested, only the outermost one commits. The callback receives whether it was committed, the error and the
   --- result of work. The timeout of the options, 30 seconds by default and 0 to disable it, rolls back a work that never finishes.
   --- The options can be left out, so transactional(work, callback) works as well.
+  ---
+  --- On a fork with transaction connections, a transaction that lost against another one, like in a deadlock, is run again up to 3 times
+  --- or as often as the retries option says, without other transactions of forks next to it. This calls work again, so do things outside of the database, like sending messages, after
+  --- the transaction. It is only done if the fork had no entities yet when the transaction started, because work would otherwise
+  --- continue with entities whose changes were rolled back.
   function transactional(work: any, options: any = nil, callback: ((boolean, string?, any) -> void)? = nil): void
     if type(options) == "function" then
       callback = options
@@ -731,6 +746,10 @@ export class EntityManager
       end
     end
 
+    self:runTransaction(work, options, self._connection:isPooled() and (tonumber(options ~= nil and options.retries or nil) ?? 3) or 0, report)
+  end
+
+  local function runTransaction(work: any, options: any, retries: number, report: (boolean, string?, any) -> void): void
     self:beginTransaction(options, function(transaction: Transaction?, beginErr: string?): void
       if transaction == nil then
         report(false, beginErr, nil)
@@ -738,16 +757,31 @@ export class EntityManager
       end
 
       local done = false
-      transaction:setTimeoutListener(function(err: string): void
+      local canRetry = retries > 0 and transaction:getLevel() == 1 and self:isEmpty()
+      local function fail(err: string?): void
+        if canRetry and self._connection:hasConflict() and self:isIdle() then
+          self:clear()
+          self._startsAlone = true
+          self:runTransaction(work, options, retries - 1, report)
+        else
+          report(false, err, nil)
+        end
+      end
+
+      transaction:setTimeoutListener(function(err: string, timedOut: boolean): void
         if not done then
           done = true
-          report(false, err, nil)
+          if timedOut then
+            report(false, err, nil)
+          else
+            fail(err)
+          end
         end
       end)
 
       local function cancel(reason: string): void
         transaction:rollback(function(_: boolean, rollbackErr: string?): void
-          report(false, rollbackErr ~= nil and (reason .. ", rollback failed: " .. rollbackErr) or reason, nil)
+          fail(rollbackErr ~= nil and (reason .. ", rollback failed: " .. rollbackErr) or reason)
         end)
       end
 
@@ -763,7 +797,11 @@ export class EntityManager
         end
 
         transaction:commit(function(committed: boolean, commitErr: string?): void
-          report(committed, commitErr, committed and result or nil)
+          if committed then
+            report(true, nil, result)
+          else
+            fail(commitErr)
+          end
         end)
       end
 
@@ -777,6 +815,14 @@ export class EntityManager
         cancel(tostring(failure))
       end
     end)
+  end
+
+  local function isEmpty(): boolean
+    return #self._inserts == 0 and #self._deletes == 0 and #self._loader:getManagedEntities() == 0
+  end
+
+  local function isIdle(): boolean
+    return #self._transactions == 0 and not self._transactionStarting and not self._flushing
   end
 
   --- Starts a transaction on the connection of this EntityManager, like beginTransaction of Doctrine, and passes a Transaction to the
@@ -809,7 +855,7 @@ export class EntityManager
     local report = callback
 
     if not self._connection:supportsTransactions() then
-      callback(nil, "Transactions need a connection with a pool size of 1")
+      callback(nil, "Transactions need a connection with a pool size of 1, or a fork and the option transactionConnections")
       return
     end
 
@@ -830,6 +876,8 @@ export class EntityManager
 
   local function startTransaction(timeout: number, callback: (Transaction?, string?) -> void): void
     self._transactionStarting = true
+    local isAlone = self._startsAlone
+    self._startsAlone = false
     self._connection:lock(function(): void
       self._connection:executeControl(self._connection:getPlatform():getBeginTransactionSql(), function(_: number?, beginErr: string?): void
         self._transactionStarting = false
@@ -843,20 +891,21 @@ export class EntityManager
         local transaction = new Transaction(self, 1)
         self._transactions = { transaction }
         self._rollbackOnly = false
+        self._loader:resetCurrent()
         self._transactionGeneration = self._transactionGeneration + 1
         local generation = self._transactionGeneration
         if timeout > 0 then
           self._transactionTimer = Timer.SetTimeout(function(): void
             self._transactionTimer = nil
             if self._transactionGeneration == generation and #self._transactions > 0 and not self._transactionEnding then
-              self:cancelTransaction("The transaction timed out after " .. timeout .. " seconds")
+              self:cancelTransaction("The transaction timed out after " .. timeout .. " seconds", true)
             end
           end, math.floor(timeout * 1000))
         end
 
         callback(transaction, nil)
       end)
-    end)
+    end, isAlone)
   end
 
   --- Commits the innermost transaction started with beginTransaction, see Transaction.commit.
@@ -1000,9 +1049,9 @@ export class EntityManager
     end)
   end
 
-  local function cancelTransaction(reason: string): void
+  local function cancelTransaction(reason: string, timedOut: boolean = false): void
     local outermost = self._transactions[1]
-    local listeners: ((string) -> void)[] = {}
+    local listeners: ((string, boolean) -> void)[] = {}
     for _, transaction in ipairs(self._transactions) do
       local listener = transaction:getTimeoutListener()
       if listener ~= nil then
@@ -1016,7 +1065,7 @@ export class EntityManager
       end
 
       for _, listener in ipairs(listeners) do
-        listener(err ?? reason)
+        listener(err ?? reason, timedOut)
       end
     end)
   end
@@ -1033,6 +1082,7 @@ export class EntityManager
 
   local function rememberWritten(entity: any, changes: { [string]: { old: any, new: any } }?): void
     self._writtenInTransaction[entity] = true
+    self._loader:markCurrent(entity)
     local metadata = MetadataRegistry.ofEntity(entity)
     if metadata == nil then
       return
@@ -1070,6 +1120,7 @@ export class EntityManager
     self._transactions = {}
     self._rollbackOnly = false
     self._transactionEnding = false
+    self._loader:resetCurrent()
     self._connection:unlock()
   end
 
@@ -1943,7 +1994,7 @@ export class Transaction
   local _level: number
   local _active: boolean = true
   local _endReason: string? = nil
-  local _timeoutListener: ((string) -> void)? = nil
+  local _timeoutListener: ((string, boolean) -> void)? = nil
 
   constructor(entityManager: EntityManager, level: number)
     self._entityManager = entityManager
@@ -2008,13 +2059,14 @@ export class Transaction
     end)
   end
 
-  --- Sets the function called when the transaction is rolled back because of its timeout. Used by EntityManager.transactional.
-  function setTimeoutListener(listener: ((string) -> void)?): void
+  --- Sets the function called with the reason and whether it was the timeout, when the transaction is rolled back because of its timeout
+  --- or an error raised in it. Used by EntityManager.transactional.
+  function setTimeoutListener(listener: ((string, boolean) -> void)?): void
     self._timeoutListener = listener
   end
 
   --- Returns the function called when the transaction times out.
-  function getTimeoutListener(): ((string) -> void)?
+  function getTimeoutListener(): ((string, boolean) -> void)?
     return self._timeoutListener
   end
 

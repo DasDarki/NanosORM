@@ -122,7 +122,7 @@ end
 
 --- Loads and queries the entities of one class. Callbacks receive (result, error) and can be awaited.
 --- Options are tables with the optional keys orderBy (an array like { "createdAt DESC" }), limit, offset, withDeleted, with (relation paths
---- to load) and eager (false skips the eager relations).
+--- to load), eager (false skips the eager relations) and lock (whether the rows are locked until the transaction ends).
 declare interface NanosORMRepository
     method getMetadata(): NanosORMEntityMetadata
     method find(id: any, callback: (any, string?) -> void): nil
@@ -148,6 +148,8 @@ declare interface NanosORMQueryBuilder
     method offset(count: number): NanosORMQueryBuilder
     method withDeleted(flag: boolean?): NanosORMQueryBuilder
     method eager(flag: boolean?): NanosORMQueryBuilder
+    --- Locks the rows until the transaction ends. By default only transactions on transaction connections do so.
+    method lock(flag: boolean?): NanosORMQueryBuilder
     method getCriteria(): any
     method getOptions(): any
     method getResult(callback: (any[]?, string?) -> void): nil
@@ -211,11 +213,13 @@ declare interface NanosORMEntityManager
     method nativeExecute(sql: string, params: any[]?, callback: (number?, string?) -> void): nil
     --- Creates an EntityManager with its own entities, flushes and transactions on the same connection, for work that must not mix with
     --- that of other callers: await em:fork():transactional(async function(em) ... end). Use only the fork inside of its transaction.
+    --- With transactionConnections several forks run transactions at the same time, and entities loaded in them are locked until the end.
     method fork(): NanosORMEntityManager
     --- Runs work(em, done) in a transaction on this EntityManager. It is flushed and committed when work finishes, returning false
     --- or an error text rolls back. Transactions nest, only the outermost commits. options.timeout rolls back after that many seconds,
-    --- 30 by default, 0 disables it.
-    method transactional(work: any, options: { timeout: number? }?, callback: ((boolean, string?, any) -> void)?): nil
+    --- 30 by default, 0 disables it. With transactionConnections a fork without entities runs work again after a deadlock, options.retries
+    --- times or 3 by default, so do things outside of the database after the transaction.
+    method transactional(work: any, options: { timeout: number?, retries: number? }?, callback: ((boolean, string?, any) -> void)?): nil
     --- Starts a transaction on this EntityManager. End it with the commit or rollback of the passed Transaction, whose rollback does
     --- nothing after the commit, so "defer transaction:rollback()" right after the start is safe.
     method beginTransaction(options: { timeout: number? }?, callback: (NanosORMTransaction?, string?) -> void): nil
@@ -399,11 +403,13 @@ declare interface NanosORMStatic
     ExpressionKind: any
 
     --- Opens a database connection and returns an EntityManager for it. Keep the pool size at 1 to get transactional flushes.
-    function connect(engine: DatabaseEngine, connectionString: string, poolSize: number?, options: { packages: any }?): NanosORMEntityManager
+    --- transactionConnections opens more connections, so forks run their transactions at the same time. SQLite ignores it.
+    function connect(engine: DatabaseEngine, connectionString: string, poolSize: number?, options: { packages: any, transactionConnections: number? }?): NanosORMEntityManager
     --- Creates a Migrator. Options: directory (where JSON migration files are read and written, relative to the server) and table.
     function createMigrator(entityManager: NanosORMEntityManager, options: any?): NanosORMMigrator
-    --- Creates an EntityManager for a custom driver and platform.
-    function connectWith(driver: NanosORMDriver, platform: any, options: { packages: any }?): NanosORMEntityManager
+    --- Creates an EntityManager for a custom driver and platform. transactionDrivers takes drivers with one connection each for the
+    --- transactions of forks.
+    function connectWith(driver: NanosORMDriver, platform: any, options: { packages: any, transactionDrivers: NanosORMDriver[]? }?): NanosORMEntityManager
     --- Returns the platform describing the SQL dialect of a nanos database engine.
     function createPlatform(engine: DatabaseEngine): any
 
