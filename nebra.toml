@@ -4,7 +4,7 @@ runtime_global = "NanosORM"
 runtime_export = "Package.Export(%name, %value)"
 name = "nanos-orm"
 target = "5.4"
-version = "0.4.0"
+version = "0.4.1"
 source = "src"
 output = "out"
 
