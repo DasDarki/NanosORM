@@ -10,6 +10,10 @@ import { EntityManager } from "./EntityManager"
 import { Migrator } from "./Migrator"
 import { getCallingPackage } from "./PackageScope"
 
+Server.Subscribe("PackageUnload", function(packageName: string): void
+  MetadataRegistry.retirePackage(packageName)
+end)
+
 --- Opens a database connection and returns an EntityManager for it. Keep the pool size at 1 to get transactional flushes.
 --- Options: packages, the nanos world packages whose entities the schema operations like autoMigrate manage besides the package calling
 --- connect, or "*" for the entities of all packages. The calling package is read from the call stack, which a Lua tail call like

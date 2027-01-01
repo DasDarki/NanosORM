@@ -21,7 +21,7 @@ Package = {
   Export = function(name, value) _G[name] = value end
 }
 local clock = 1782900000000
-Server = { GetTime = function() clock = clock + 1 return clock end }
+Server = { Subscribe = function() end, GetTime = function() clock = clock + 1 return clock end }
 DatabaseEngine = { SQLite = 0, MySQL = 1, PostgreSQL = 2 }
 Vector = function(x, y, z) return { X = x, Y = y, Z = z } end
 Rotator = function(p, y, r) return { Pitch = p, Yaw = y, Roll = r } end

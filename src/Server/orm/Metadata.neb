@@ -210,7 +210,24 @@ export class MetadataRegistry
       MetadataRegistry._byName[packageKey] = {}
     end
 
-    MetadataRegistry._byName[packageKey][metadata.className] = metadata
+    local classes = MetadataRegistry._byName[packageKey]
+    for className, known in pairs(classes) do
+      if known.isRetired then
+        classes[className] = nil
+      end
+    end
+
+    classes[metadata.className] = metadata
+  end
+
+  --- Retires the entities of an unloaded package, so schema operations ignore them. Their metadata stays available by class, because
+  --- saving started while the package unloads may still be running.
+  static function retirePackage(packageName: string): void
+    for _, metadata in pairs(MetadataRegistry._byClass) do
+      if metadata.packageName == packageName then
+        metadata.isRetired = true
+      end
+    end
   end
 
   --- Returns the metadata of exactly the given class.
@@ -277,11 +294,13 @@ export class MetadataRegistry
     return nil
   end
 
-  --- Returns all registered metadata.
+  --- Returns all registered metadata, without entities of unloaded packages.
   static function all(): EntityMetadata[]
     local result: EntityMetadata[] = {}
     for _, metadata in pairs(MetadataRegistry._byClass) do
-      table.insert(result, metadata as EntityMetadata)
+      if not metadata.isRetired then
+        table.insert(result, metadata as EntityMetadata)
+      end
     end
 
     return result
@@ -667,6 +686,7 @@ export class EntityMetadata
 
   --- The nanos world package that mapped the entity, nil if unknown. Relation targets are looked up in it first.
   packageName: string? = nil
+  isRetired: boolean = false
 
   local _columnsByField: { [string]: ColumnMetadata } = {}
   local _columnsByName: { [string]: ColumnMetadata } = {}
