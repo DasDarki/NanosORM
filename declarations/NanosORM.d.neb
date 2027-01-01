@@ -284,6 +284,7 @@ declare interface NanosORMExpr
     function overlaps(geometry: any): any
     function spatialEquals(geometry: any): any
     function dwithin(geometry: any, distance: number): any
+    function dwithin3D(geometry: any, distance: number): any
     function withinDistance(geometry: any, distance: number): any
     function distanceLt(geometry: any, distance: number): any
     function distanceLte(geometry: any, distance: number): any

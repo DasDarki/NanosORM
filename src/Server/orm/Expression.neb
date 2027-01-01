@@ -1,3 +1,5 @@
+import { Geometry } from "../types/Geometry"
+
 --- The kinds of conditions an Expression can describe.
 export enum ExpressionKind
   Compare = "compare"
@@ -284,6 +286,16 @@ export class Expr
   --- Matches spatial values within the given distance of the geometry. Alias of dwithin.
   static function withinDistance(geometry: any, distance: number): Expression
     return spatialDistance("ST_DWithin", geometry, distance)
+  end
+
+  --- Matches spatial values within the given distance of the geometry in all three dimensions, using ST_3DDWithin on PostGIS.
+  --- Column and geometry need a Z value, and a Vector keeps its Z value only for PointZ columns. Geography is not supported.
+  static function dwithin3D(geometry: any, distance: number): Expression
+    if geometry is Geometry and not (geometry as Geometry).hasZ then
+      error("Expr.dwithin3D needs a geometry with a Z value", 2)
+    end
+
+    return spatialDistance("ST_3DDWithin", geometry, distance)
   end
 
   --- Matches spatial values whose distance to the geometry is less than the given distance.
