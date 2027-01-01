@@ -3,7 +3,12 @@ set -u
 TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(dirname "$TESTS_DIR")"
 FILTER="${1:-}"
-LUA="${LUA:-lua5.4}"
+LUA="${LUA:-$(command -v lua5.4 || command -v lua)}"
+
+if ! "$LUA" -e 'assert(_VERSION == "Lua 5.4" or _VERSION == "Lua 5.5")' 2> /dev/null; then
+    echo "the tests need Lua 5.4, set LUA to its path"
+    exit 1
+fi
 
 (cd "$ROOT_DIR" && nebra build > /dev/null) || { echo "build failed"; exit 1; }
 
